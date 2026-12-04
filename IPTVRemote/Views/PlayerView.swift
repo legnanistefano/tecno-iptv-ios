@@ -11,14 +11,26 @@ struct LiveLaunch: Identifiable {
     let index: Int
 }
 
+/// Episodio in coda (serie): il player passa da solo al successivo a fine puntata.
+struct EpisodeQueueItem: Identifiable {
+    let id: String           // id dell'episodio
+    let title: String        // es. "S1 E3 · Titolo"
+    let url: URL             // file scaricato se presente, altrimenti flusso in streaming
+    let resumeKey: String    // "ep:<id episodio>"
+    let onStart: () -> Void  // lo registra in "Continua a guardare" (app.noteWatching …)
+}
+
 /// Player a schermo intero basato su VLC (vedi VLCPlayerView.swift).
 ///
 /// - Diretta: cambio canale con ◀︎ ▶︎, scorrendo a destra/sinistra o dalla lista
-///   laterale; riconnessione automatica se il flusso cade.
+///   laterale, ritorno al canale precedente; riconnessione automatica se il flusso
+///   cade; registrazione in Documents/Recordings.
 /// - On-demand (`resumeKey`): barra di avanzamento, ±10 s con doppio tocco ai lati,
-///   salvataggio e ripresa della posizione.
+///   salvataggio e ripresa della posizione; con `episodes` passa all'episodio
+///   successivo (conto alla rovescia di 10 s a fine puntata).
 /// - Sempre: tracce audio/sottotitoli, formato video (Adatta/Riempi/16:9/4:3/1:1),
-///   luminosità (scorri a sinistra) e volume (scorri a destra), rotazione.
+///   velocità e sincronia, info flusso, luminosità (scorri a sinistra) e volume
+///   (scorri a destra), rotazione, comandi sulla schermata di blocco, controllo VPN.
 struct PlayerView: View {
     let url: URL
     let title: String
@@ -26,9 +38,12 @@ struct PlayerView: View {
     var resumeKey: String? = nil
     var channels: [XtreamLiveStream] = []
     var channelIndex: Int = 0
+    var episodes: [EpisodeQueueItem] = []
+    var episodeIndex: Int = 0
 
     @EnvironmentObject var app: AppState
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var vlc = VLCController()
 
     @State private var showControls = true
@@ -52,6 +67,30 @@ struct PlayerView: View {
     @State private var landscape = false
     @State private var airPlay: AirPlayLaunch?
     @State private var started = false
+    @State private var didBegin = false            // riproduzione avviata (dopo l'eventuale controllo VPN)
+    @State private var vpnGate = false
+    @State private var tickTask: Task<Void, Never>?
+
+    // Episodi
+    @State private var currentResumeKey: String?
+    @State private var epIndex = 0
+    @State private var nextCountdown: Int?
+    @State private var nextTask: Task<Void, Never>?
+    @State private var currentEnded = false         // il contenuto attuale è arrivato alla fine
+
+    // Diretta: canale in onda (dopo l'attesa dello zapping) e quello di prima.
+    @State private var playingIndex: Int?
+    @State private var previousIndex: Int?
+
+    // Registrazione
+    @State private var recStart: Date?
+    @State private var recChannel = ""
+    @State private var recSession: URL?
+
+    // Velocità e sincronia / info flusso
+    @State private var showTuning = false
+    @State private var showInfo = false
+    @State private var info: StreamInfo?
 
     private struct AirPlayLaunch: Equatable { let url: URL; let start: Double }
 
@@ -59,6 +98,11 @@ struct PlayerView: View {
     private struct HUD: Equatable { let icon: String; let value: Float }
 
     private var canZap: Bool { live && channels.count > 1 }
+    private var hasNextEpisode: Bool { !live && epIndex + 1 < episodes.count }
+    private var canGoBack: Bool {
+        guard canZap, let p = previousIndex else { return false }
+        return p < channels.count
+    }
 
     var body: some View {
         GeometryReader { geo in
@@ -74,9 +118,14 @@ struct PlayerView: View {
                 if let hud { hudView(hud) }
                 if seekFlash != 0 { seekFlashView(geo) }
                 if let toast { toastView(toast) }
+                if showInfo, let info { infoPanel(info) }
+                if let start = recStart { recBadge(start) }
 
                 if showControls {
                     controls(geo).transition(.opacity)
+                }
+                if let n = nextCountdown, hasNextEpisode {
+                    nextEpisodeCard(n, geo).transition(.opacity).zIndex(5)
                 }
                 if showChannelList && canZap {
                     channelPanel(geo).transition(.move(edge: .trailing))
@@ -91,9 +140,20 @@ struct PlayerView: View {
                         } else {
                             vlc.retryNow(at: live ? nil : (secs > 5 ? secs : a.start))
                         }
+                        // AVPlayerViewController ha lasciato "In riproduzione": torna a VLC.
+                        registerRemote()
                     }
                     .transition(.opacity)
                     .zIndex(10)
+                }
+                if vpnGate {
+                    VPNGateView(
+                        blocking: VPNMonitor.shared.mode == .block,
+                        onContinue: { beginPlayback() },
+                        onCancel: { vpnGate = false; dismiss() }
+                    )
+                    .transition(.opacity)
+                    .zIndex(20)
                 }
             }
             .onChange(of: geo.size) { _ in
@@ -107,9 +167,21 @@ struct PlayerView: View {
         .preferredColorScheme(.dark)
         .animation(.easeInOut(duration: 0.2), value: showControls)
         .animation(.easeInOut(duration: 0.25), value: showChannelList)
+        .animation(.easeInOut(duration: 0.2), value: nextCountdown == nil)
         .sheet(isPresented: $showTracks) { TrackSelectionSheet(vlc: vlc) }
+        .sheet(isPresented: $showTuning) { PlaybackTuningSheet(vlc: vlc, live: live) }
         .onAppear { startPlayback() }
         .onDisappear { teardown() }
+        .onChange(of: vlc.playing) { _ in updateNowPlaying() }
+        .onChange(of: scenePhase) { phase in
+            // Schermo bloccato / app in background: l'audio continua (sessione .playback),
+            // la decodifica video si spegne finché non si torna nell'app.
+            switch phase {
+            case .background: vlc.enterBackground()
+            case .active: vlc.enterForeground()
+            default: break
+            }
+        }
     }
 
     // MARK: - gesti sul video
@@ -252,6 +324,93 @@ struct PlayerView: View {
         .allowsHitTesting(false)
     }
 
+    /// Pannello "Info flusso" in alto a sinistra (aggiornato ogni secondo).
+    private func infoPanel(_ i: StreamInfo) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            infoLine("Tipo", "\(i.kind) · \(i.state)")
+            infoLine("Video", i.resolution ?? "—")
+            if let f = i.frameRate { infoLine("Fotogrammi", f) }
+            infoLine("Codec video", i.videoCodec ?? "—")
+            infoLine("Audio", i.audio ?? "—")
+            infoLine("Bitrate", i.bitrate ?? "—")
+            if i.lostPictures > 0 { infoLine("Persi", "\(i.lostPictures) fotogrammi") }
+        }
+        .font(.caption2.monospacedDigit())
+        .foregroundStyle(.white)
+        .padding(10)
+        .background(Color.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 10))
+        .frame(maxWidth: 300, alignment: .leading)
+        .padding(.top, 56)
+        .padding(.leading, 12)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .allowsHitTesting(false)
+    }
+
+    private func infoLine(_ label: String, _ value: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Text(label).foregroundStyle(.white.opacity(0.6)).frame(width: 74, alignment: .leading)
+            Text(value).lineLimit(2)
+        }
+    }
+
+    /// Bollino rosso "REC mm:ss" (sempre visibile mentre si registra).
+    private func recBadge(_ start: Date) -> some View {
+        TimelineView(.periodic(from: start, by: 1)) { ctx in
+            HStack(spacing: 6) {
+                Circle().fill(.white).frame(width: 8, height: 8)
+                Text("REC \(Self.clock(ctx.date.timeIntervalSince(start)))")
+                    .font(.caption.weight(.bold).monospacedDigit())
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 10).padding(.vertical, 5)
+            .background(Color.red, in: Capsule())
+        }
+        .padding(.top, 56)
+        .padding(.trailing, 12)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+        .allowsHitTesting(false)
+    }
+
+    private static func clock(_ seconds: TimeInterval) -> String {
+        let t = max(0, Int(seconds))
+        return t >= 3600 ? String(format: "%d:%02d:%02d", t / 3600, (t % 3600) / 60, t % 60)
+                         : String(format: "%02d:%02d", t / 60, t % 60)
+    }
+
+    /// Scheda "Prossimo episodio" con conto alla rovescia.
+    private func nextEpisodeCard(_ n: Int, _ geo: GeometryProxy) -> some View {
+        let next = episodes[epIndex + 1]
+        return VStack(alignment: .leading, spacing: 8) {
+            Text("Prossimo episodio")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.white.opacity(0.7))
+            Text(next.title)
+                .font(.headline)
+                .lineLimit(2)
+            HStack(spacing: 8) {
+                ProgressView(value: Double(10 - n), total: 10).tint(.white)
+                Text("\(n) s").font(.caption.monospacedDigit()).foregroundStyle(.white.opacity(0.8))
+            }
+            HStack(spacing: 10) {
+                Button { playNextEpisode() } label: {
+                    Label("Guarda ora", systemImage: "play.fill")
+                }
+                .buttonStyle(.borderedProminent)
+                Button("Annulla") { cancelNextEpisode() }
+                    .buttonStyle(.bordered)
+            }
+            .padding(.top, 2)
+        }
+        .foregroundStyle(.white)
+        .padding(14)
+        .frame(width: min(320, max(200, geo.size.width - 32)), alignment: .leading)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
+        .environment(\.colorScheme, .dark)
+        .padding(.bottom, 64)
+        .padding(.trailing, 16)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+    }
+
     // MARK: - comandi
 
     private func controls(_ geo: GeometryProxy) -> some View {
@@ -303,11 +462,24 @@ struct PlayerView: View {
                     showChannelList.toggle(); scheduleHide()
                 }
             }
+            if live {
+                recordButton
+            }
             roundButton("airplayvideo", label: "Trasmetti su TV o auto") { startAirPlay() }
             roundButton(landscape ? "iphone" : "iphone.landscape", label: "Ruota") { rotate() }
             Menu {
                 Button { showTracks = true } label: {
                     Label("Audio e sottotitoli", systemImage: "captions.bubble")
+                }
+                Button { showTuning = true } label: {
+                    Label("Velocità e sincronia", systemImage: "speedometer")
+                }
+                Button { toggleInfo() } label: {
+                    if showInfo {
+                        Label("Nascondi info flusso", systemImage: "info.circle.fill")
+                    } else {
+                        Label("Info flusso", systemImage: "info.circle")
+                    }
                 }
                 Section("Formato video") {
                     ForEach(VideoFit.allCases, id: \.self) { f in
@@ -329,12 +501,29 @@ struct PlayerView: View {
         }
     }
 
+    /// Registra la diretta (rosso pieno mentre registra).
+    private var recordButton: some View {
+        Button { toggleRecording() } label: {
+            Image(systemName: vlc.recording ? "stop.circle.fill" : "record.circle")
+                .font(.system(size: 18, weight: .semibold))
+                .foregroundStyle(vlc.recording ? Color.red : Color.white)
+                .frame(width: 40, height: 40)
+                .background(.ultraThinMaterial, in: Circle())
+        }
+        .accessibilityLabel(vlc.recording ? "Ferma registrazione" : "Registra")
+    }
+
     private var transport: some View {
-        HStack(spacing: 44) {
+        let crowded = canGoBack || hasNextEpisode
+        return HStack(spacing: crowded ? 32 : 44) {
             if live {
+                if canGoBack {
+                    Button { zapBack() } label: { Image(systemName: "arrow.uturn.backward") }
+                        .accessibilityLabel("Canale precedente")
+                }
                 if canZap {
                     Button { zap(-1) } label: { Image(systemName: "backward.end.fill") }
-                        .accessibilityLabel("Canale precedente")
+                        .accessibilityLabel("Canale prima nella lista")
                 }
             } else {
                 Button { vlc.skip(-10); scheduleHide() } label: { Image(systemName: "gobackward.10") }
@@ -351,6 +540,10 @@ struct PlayerView: View {
                 }
             } else {
                 Button { vlc.skip(30); scheduleHide() } label: { Image(systemName: "goforward.30") }
+                if hasNextEpisode {
+                    Button { playNextEpisode() } label: { Image(systemName: "forward.end.fill") }
+                        .accessibilityLabel("Episodio successivo")
+                }
             }
         }
         .font(.title)
@@ -460,28 +653,36 @@ struct PlayerView: View {
     private func startAirPlay() {
         let src: URL?
         if live, index < channels.count {
-            src = app.client?.liveURL(streamId: channels[index].streamId, format: .m3u8)
+            // Canale Xtream: versione HLS; canale M3U: il suo indirizzo diretto (se HLS/MP4).
+            src = app.client?.castURL(live: channels[index]).flatMap { AirPlayPlayerView.compatibleURL($0) }
         } else {
             src = vlc.sourceURL.flatMap { AirPlayPlayerView.compatibleURL($0) }
         }
         guard let u = src else {
-            showToast("MKV/AVI non si possono trasmettere: solo sull'iPhone")
+            showToast(live ? "Questo canale non si può trasmettere: solo sull'iPhone"
+                           : "MKV/AVI non si possono trasmettere: solo sull'iPhone")
             return
         }
         let pos = live ? 0 : vlc.currentSeconds
+        finishRecording()
+        cancelNextEpisode()
         zapTask?.cancel(); zapTask = nil      // uno zapping in sospeso riaprirebbe VLC dietro AirPlay
         vlc.stop()
         showControls = false
+        // AVPlayerViewController pubblica da sé "In riproduzione": il servizio si fa da parte.
+        NowPlayingService.shared.deactivate()
         airPlay = AirPlayLaunch(url: u, start: pos)
     }
 
     private func zap(_ delta: Int) {
         guard canZap, delta != 0 else { return }
+        finishRecording()
         let n = channels.count
         index = ((index + delta) % n + n) % n
-        let ch = channels[index]
+        let target = index
+        let ch = channels[target]
         currentTitle = ch.name
-        showToast("\(index + 1) · \(ch.name)")
+        showToast("\(target + 1) · \(ch.name)")
         // Breve attesa: premendo più volte di fila si salta ai canali successivi
         // senza aprire ogni flusso intermedio.
         zapTask?.cancel()
@@ -490,8 +691,195 @@ struct PlayerView: View {
             guard !Task.isCancelled, let u = app.client?.playbackURL(live: ch) else { return }
             vlc.switchTo(url: u, live: true)
             UserDefaults.standard.set(ch.streamId, forKey: "lastLiveChannel")
+            commitChannel(target)
         }
         scheduleHide()
+    }
+
+    /// Torna al canale guardato prima di quello attuale.
+    private func zapBack() {
+        guard canGoBack, let p = previousIndex else { return }
+        zap(p - index)
+    }
+
+    /// Un canale è partito davvero: aggiorna "canale precedente", recenti e schermata di blocco.
+    private func commitChannel(_ i: Int) {
+        guard i < channels.count else { return }
+        if let p = playingIndex, p != i { previousIndex = p }
+        playingIndex = i
+        app.noteRecentChannel(channels[i].streamId)
+        updateNowPlaying()
+    }
+
+    // MARK: - episodio successivo
+
+    /// Fine vera del contenuto on-demand (segnalata da VLC).
+    private func handleEnded() {
+        guard !live, didBegin else { return }
+        // Visto fino in fondo: niente ripresa a fine titoli la prossima volta.
+        if let k = currentResumeKey, vlc.durationSeconds > 0 {
+            app.setResume(k, seconds: 0, duration: vlc.durationSeconds)
+            app.commitResume()
+            currentEnded = true
+        }
+        if hasNextEpisode { startNextCountdown() }
+    }
+
+    private func startNextCountdown() {
+        nextTask?.cancel()
+        nextCountdown = 10
+        nextTask = Task {
+            var n = 10
+            while n > 0 {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                if Task.isCancelled { return }
+                n -= 1
+                nextCountdown = n
+            }
+            playNextEpisode()
+        }
+    }
+
+    private func cancelNextEpisode() {
+        nextTask?.cancel(); nextTask = nil
+        nextCountdown = nil
+    }
+
+    /// Passa all'episodio successivo della coda (fine puntata, "Guarda ora" o pulsante).
+    private func playNextEpisode() {
+        guard hasNextEpisode else { return }
+        cancelNextEpisode()
+        // Salva la posizione di quello attuale (se non è già arrivato in fondo).
+        if let k = currentResumeKey, !currentEnded {
+            let s = vlc.currentSeconds
+            if s > 5 { app.setResume(k, seconds: s, duration: vlc.durationSeconds) }
+        }
+        app.commitResume()
+        epIndex += 1
+        let next = episodes[epIndex]
+        next.onStart()
+        currentTitle = next.title
+        setResumeKey(next.resumeKey)
+        currentEnded = false
+        let start = app.resumePosition(next.resumeKey)
+        vlc.switchTo(url: next.url, live: false, startSeconds: start)
+        registerRemote()       // aggiorna "successivo" sulla schermata di blocco
+        showToast(next.title)
+        scheduleHide()
+    }
+
+    private func setResumeKey(_ k: String?) {
+        currentResumeKey = k
+        vlc.resumeKey = k
+    }
+
+    // MARK: - registrazione
+
+    private func toggleRecording() {
+        if vlc.recording { finishRecording(); return }
+        guard live, didBegin, !vlc.failed, !vlc.buffering else {
+            showToast("Attendi che il canale sia partito")
+            return
+        }
+        let session = RecordingPaths.newSession()
+        if vlc.startRecording(in: session) {
+            recStart = Date()
+            recChannel = currentTitle
+            recSession = session
+            showToast("Registrazione avviata")
+        } else {
+            try? FileManager.default.removeItem(at: session)
+            showToast("Impossibile registrare questo flusso")
+        }
+        scheduleHide()
+    }
+
+    /// Ferma la registrazione (pulsante, zapping, AirPlay, chiusura) e la salva.
+    private func finishRecording(notify: Bool = true) {
+        guard let start = recStart, let session = recSession else { return }
+        let channel = recChannel
+        recStart = nil
+        recSession = nil
+        let save: (String?) -> Void = { path in
+            Task { @MainActor in
+                saveRecording(session: session, path: path, channel: channel, start: start, notify: notify)
+            }
+        }
+        if vlc.recording {
+            vlc.stopRecording(completion: save)
+        } else {
+            // VLC l'ha già chiusa da solo: lascia un attimo per finire di scrivere il file.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { save(nil) }
+        }
+    }
+
+    /// VLC ha chiuso la registrazione da solo (flusso caduto o riaperto).
+    private func recordingInterrupted(_ path: String?) {
+        guard let start = recStart, let session = recSession else { return }
+        let channel = recChannel
+        recStart = nil
+        recSession = nil
+        saveRecording(session: session, path: path, channel: channel, start: start, notify: true)
+    }
+
+    private func saveRecording(session: URL, path: String?, channel: String, start: Date, notify: Bool) {
+        let saved = RecordingStore.shared.finalize(session: session, producedPath: path,
+                                                   channel: channel, start: start)
+        guard notify else { return }
+        showToast(saved != nil ? "Registrazione salvata in Download" : "Registrazione non riuscita")
+    }
+
+    // MARK: - info flusso, schermata di blocco
+
+    private func toggleInfo() {
+        showInfo.toggle()
+        info = showInfo ? vlc.streamInfo() : nil
+    }
+
+    /// Aggiornamenti periodici: info flusso e "In riproduzione".
+    private func startTicker() {
+        tickTask?.cancel()
+        tickTask = Task {
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                if Task.isCancelled { break }
+                if showInfo { info = vlc.streamInfo() }
+                updateNowPlaying()
+            }
+        }
+    }
+
+    /// Comandi della schermata di blocco / Centro di Controllo / cuffie.
+    private func registerRemote() {
+        guard didBegin, airPlay == nil else { return }
+        let ctl = vlc
+        var c = NowPlayingService.Commands(
+            play: { ctl.play() },
+            pause: { ctl.pause() },
+            toggle: { ctl.toggle() }
+        )
+        if !live {
+            c.skip = { secs in ctl.skip(Int32(secs.rounded())) }
+            c.seek = { secs in ctl.seek(seconds: secs) }
+            if hasNextEpisode {
+                c.next = { Task { @MainActor in playNextEpisode() } }
+            }
+        } else if canZap {
+            c.next = { Task { @MainActor in zap(1) } }
+            c.previous = { Task { @MainActor in zap(-1) } }
+        }
+        NowPlayingService.shared.activate(c)
+        updateNowPlaying()
+    }
+
+    private func updateNowPlaying() {
+        guard didBegin, airPlay == nil, NowPlayingService.shared.isActive else { return }
+        let logo: String? = (live && index < channels.count) ? channels[index].icon : nil
+        let subtitle: String? = live ? (nowOnAir?.title ?? "Diretta") : nil
+        NowPlayingService.shared.update(
+            title: currentTitle, subtitle: subtitle, live: live,
+            elapsed: vlc.currentSeconds, duration: vlc.durationSeconds,
+            playing: vlc.playing, rate: vlc.rate, artworkURL: logo)
     }
 
     private func flashSeek(_ dir: Int) {
@@ -521,30 +909,66 @@ struct PlayerView: View {
         guard !started else { return }
         started = true
         index = channels.isEmpty ? 0 : min(max(channelIndex, 0), channels.count - 1)
+        epIndex = episodes.isEmpty ? 0 : min(max(episodeIndex, 0), episodes.count - 1)
         currentTitle = title
+        setResumeKey(resumeKey)
         UIApplication.shared.isIdleTimerDisabled = true      // lo schermo non si spegne durante la visione
         VLCController.activateAudioSession()
-        let a = app, lv = live, rk = resumeKey
-        let start = (!lv && rk != nil) ? app.resumePosition(rk!) : 0
-        vlc.onTick = { secs, dur in
-            guard !lv, let k = rk else { return }
+        let a = app, lv = live, ctl = vlc
+        // La chiave si legge dal controller a ogni avanzamento: cambia con l'episodio successivo.
+        vlc.onTick = { [weak ctl] secs, dur in
+            guard !lv, let k = ctl?.resumeKey else { return }
             Task { @MainActor in a.setResume(k, seconds: secs, duration: dur) }
         }
+        vlc.onEnded = { Task { @MainActor in handleEnded() } }
+        vlc.onRecordingStopped = { path in Task { @MainActor in recordingInterrupted(path) } }
+
+        // Controllo VPN prima di aprire un flusso di rete (i file locali non passano di qui).
+        let vpn = VPNMonitor.shared
+        vpn.refresh()
+        if vpn.needsGate(for: url) {
+            showControls = false
+            vpnGate = true
+            return
+        }
+        beginPlayback()
+    }
+
+    /// Avvio vero della riproduzione (subito, o quando il controllo VPN dà il via).
+    private func beginPlayback() {
+        vpnGate = false
+        guard !didBegin else { return }
+        didBegin = true
+        let start = (!live && currentResumeKey != nil) ? app.resumePosition(currentResumeKey!) : 0
         vlc.configure(url: url, startSeconds: start, live: live)
         vlc.play()
         if live, index < channels.count {
             UserDefaults.standard.set(channels[index].streamId, forKey: "lastLiveChannel")
         }
+        registerRemote()
+        if live, index < channels.count { commitChannel(index) }
+        startTicker()
+        showControls = true
         scheduleHide()
     }
 
     private func teardown() {
+        finishRecording(notify: false)
         hideTask?.cancel(); zapTask?.cancel(); toastTask?.cancel(); hudTask?.cancel()
-        if !live, let k = resumeKey {
-            let s = vlc.currentSeconds
-            if s > 5 { app.setResume(k, seconds: s, duration: vlc.durationSeconds) }
+        nextTask?.cancel(); tickTask?.cancel()
+        NowPlayingService.shared.deactivate()
+        if !live, didBegin, let k = currentResumeKey {
+            // Se è arrivato in fondo la ripresa è già stata azzerata (a meno che sia ripartito).
+            if !currentEnded || vlc.playing {
+                let s = vlc.currentSeconds
+                if s > 5 { app.setResume(k, seconds: s, duration: vlc.durationSeconds) }
+            }
             app.commitResume()
         }
+        // Le chiusure catturano la vista: staccale per non tenere vivo il controller.
+        vlc.onTick = nil
+        vlc.onEnded = nil
+        vlc.onRecordingStopped = nil
         vlc.stop()
         UIApplication.shared.isIdleTimerDisabled = false
         if landscape { OrientationLock.set(.portrait) }
@@ -616,6 +1040,107 @@ struct TrackSelectionSheet: View {
                 if selected { Image(systemName: "checkmark").foregroundStyle(Color.accentColor) }
             }
         }
+    }
+}
+
+// MARK: - Velocità e sincronia
+
+struct PlaybackTuningSheet: View {
+    @ObservedObject var vlc: VLCController
+    let live: Bool
+    @Environment(\.dismiss) private var dismiss
+
+    private let speeds: [Float] = [0.5, 0.75, 1, 1.25, 1.5, 2]
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if !live {
+                    Section("Velocità") {
+                        ForEach(speeds, id: \.self) { r in
+                            row(Self.speedLabel(r), r == vlc.rate) { vlc.setRate(r) }
+                        }
+                    }
+                }
+                Section {
+                    delayRow(vlc.audioDelayMs, step: 50) { vlc.setAudioDelay(ms: $0) }
+                } header: {
+                    Text("Ritardo audio")
+                } footer: {
+                    Text("Se le voci arrivano prima del movimento delle labbra, aumenta il ritardo (+).")
+                }
+                Section {
+                    delayRow(vlc.subtitleDelayMs, step: 100) { vlc.setSubtitleDelay(ms: $0) }
+                } header: {
+                    Text("Ritardo sottotitoli")
+                } footer: {
+                    Text("Se i sottotitoli compaiono troppo presto, aumenta il ritardo (+).")
+                }
+                Section {
+                    ForEach(SubtitleSize.allCases) { size in
+                        row(size.label, size == vlc.subtitleSize) { vlc.setSubtitleSize(size) }
+                    }
+                } header: {
+                    Text("Dimensione sottotitoli")
+                } footer: {
+                    Text("Cambiando dimensione il video riparte dallo stesso punto.")
+                }
+            }
+            .navigationTitle("Velocità e sincronia")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) { Button("Fine") { dismiss() } }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    private func delayRow(_ value: Int, step: Int, set: @escaping (Int) -> Void) -> some View {
+        HStack(spacing: 14) {
+            Button { set(value - step) } label: {
+                Image(systemName: "minus.circle.fill").font(.title2)
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel("Meno \(step) millisecondi")
+            Text(Self.delayLabel(value))
+                .font(.body.monospacedDigit())
+                .frame(minWidth: 86)
+            Button { set(value + step) } label: {
+                Image(systemName: "plus.circle.fill").font(.title2)
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel("Più \(step) millisecondi")
+            Spacer(minLength: 8)
+            Button("Azzera") { set(0) }
+                .buttonStyle(.borderless)
+                .disabled(value == 0)
+        }
+    }
+
+    private func row(_ name: String, _ selected: Bool, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack {
+                Text(name).foregroundStyle(.primary)
+                Spacer()
+                if selected { Image(systemName: "checkmark").foregroundStyle(Color.accentColor) }
+            }
+        }
+    }
+
+    /// 1 -> "Normale", 1.25 -> "1,25×".
+    static func speedLabel(_ r: Float) -> String {
+        if r == 1 { return "Normale" }
+        var s = String(format: "%.2f", Double(r))
+        while s.hasSuffix("0") { s.removeLast() }
+        if s.hasSuffix(".") { s.removeLast() }
+        return s.replacingOccurrences(of: ".", with: ",") + "×"
+    }
+
+    /// 0 -> "0 ms", 150 -> "+0,15 s", -50 -> "−0,05 s".
+    static func delayLabel(_ ms: Int) -> String {
+        if ms == 0 { return "0 ms" }
+        let s = String(format: "%.2f s", Double(abs(ms)) / 1000).replacingOccurrences(of: ".", with: ",")
+        return (ms > 0 ? "+" : "−") + s
     }
 }
 

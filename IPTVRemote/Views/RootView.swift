@@ -26,21 +26,45 @@ struct RootView: View {
     }
 }
 
+/// Schede in basso (la selezione serve ad aprire Live TV dal tocco su un promemoria).
+enum MainTab: Hashable {
+    case live, movies, series, search, downloads
+}
+
 struct MainTabView: View {
+    @EnvironmentObject var app: AppState
+    @State private var tab: MainTab = .live
+
     var body: some View {
         // 5 schede (oltre la 5ª iOS le nasconderebbe in "Altro").
         // Le Impostazioni si aprono dall'ingranaggio in alto a sinistra.
-        TabView {
+        TabView(selection: $tab) {
             LiveTVView()
                 .tabItem { Label("Live TV", systemImage: "tv") }
+                .tag(MainTab.live)
             MoviesView()
                 .tabItem { Label("Film", systemImage: "film") }
+                .tag(MainTab.movies)
             SeriesView()
                 .tabItem { Label("Serie", systemImage: "rectangle.stack") }
+                .tag(MainTab.series)
             SearchView()
                 .tabItem { Label("Cerca", systemImage: "magnifyingglass") }
+                .tag(MainTab.search)
             DownloadsView()
                 .tabItem { Label("Download", systemImage: "arrow.down.circle") }
+                .tag(MainTab.downloads)
+        }
+        // Tocco su un promemoria (anche ad app chiusa: il valore resta in attesa
+        // finché questa vista non compare): vai su Live TV e apri il canale.
+        .onReceive(ReminderManager.shared.$tappedStreamID) { id in
+            guard let id else { return }
+            ReminderManager.shared.tappedStreamID = nil
+            tab = .live
+            app.pendingLiveStreamID = id
+        }
+        .onChange(of: app.pendingLiveStreamID) { id in
+            if id != nil { tab = .live }
         }
     }
 }

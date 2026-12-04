@@ -79,6 +79,8 @@ struct SearchView: View {
         }
         .onChange(of: app.adultUnlocked) { _ in ready = false; Task { await prepare() } }
         .onChange(of: app.parentalEnabled) { _ in ready = false; Task { await prepare() } }
+        // Categorie nascoste a mano da "Gestisci categorie": i loro contenuti escono dai risultati.
+        .onChange(of: app.userHiddenCats) { _ in ready = false; Task { await prepare() } }
         .sheet(item: $sheetChannel) { ch in ChannelSheet(channel: ch) }
         .fullScreenCover(item: $launch) { l in
             PlayerView(url: l.url, title: l.channels[l.index].name, live: true,
@@ -90,21 +92,23 @@ struct SearchView: View {
         let list = liveHits
         guard let i = list.firstIndex(where: { $0.id == ch.id }),
               let url = app.client?.playbackURL(live: ch) else { return }
+        app.noteRecentChannel(ch.streamId)
         launch = LiveLaunch(url: url, channels: list, index: i)
     }
 
     private func prepare(force: Bool = false) async {
         guard force || !ready else { return }
         // Usa le cache già caricate dalle altre schede (o le popola ora).
-        // Con il controllo genitori attivo, le categorie per adulti non compaiono nei risultati.
+        // Con il controllo genitori attivo, le categorie per adulti non compaiono nei risultati;
+        // lo stesso per le categorie nascoste a mano.
         if let l = try? await app.live() {
-            let h = app.hiddenCategoryIDs(l.cats); live = l.items.filter { !h.contains($0.categoryId ?? "") }
+            let h = app.excludedCategoryIDs(l.cats, kind: .live); live = l.items.filter { !h.contains($0.categoryId ?? "") }
         }
         if let m = try? await app.vod() {
-            let h = app.hiddenCategoryIDs(m.cats); movies = m.items.filter { !h.contains($0.categoryId ?? "") }
+            let h = app.excludedCategoryIDs(m.cats, kind: .vod); movies = m.items.filter { !h.contains($0.categoryId ?? "") }
         }
         if let s = try? await app.seriesCatalog() {
-            let h = app.hiddenCategoryIDs(s.cats); series = s.items.filter { !h.contains($0.categoryId ?? "") }
+            let h = app.excludedCategoryIDs(s.cats, kind: .series); series = s.items.filter { !h.contains($0.categoryId ?? "") }
         }
         ready = true
     }

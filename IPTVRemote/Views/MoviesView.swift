@@ -10,13 +10,18 @@ struct MoviesView: View {
     @State private var search = ""
     @State private var onlyFav = false
     @State private var state: LoadState<Void> = .idle
+    @State private var showCategoryManager = false
 
     private let colsGrid = [GridItem(.adaptive(minimum: 110), spacing: 12)]
 
     @AppStorage("sortVOD") private var sort = 0
 
-    private var hidden: Set<String> { app.hiddenCategoryIDs(cats) }
-    private var visibleCats: [XtreamCategory] { cats.filter { !hidden.contains($0.id) } }
+    /// Categorie escluse: controllo genitori + nascoste a mano.
+    private var hidden: Set<String> { app.excludedCategoryIDs(cats, kind: .vod) }
+    private var visibleCats: [XtreamCategory] {
+        let h = hidden
+        return app.orderedCategories(cats, kind: .vod).filter { !h.contains($0.id) }
+    }
 
     private var filtered: [XtreamVODStream] {
         let h = hidden
@@ -72,6 +77,10 @@ struct MoviesView: View {
             .searchable(text: $search, prompt: "Cerca un film")
             .toolbar {
                 ToolbarItemGroup(placement: .navigationBarTrailing) {
+                    Button { showCategoryManager = true } label: {
+                        Image(systemName: "slider.horizontal.3")
+                    }
+                    .accessibilityLabel("Gestisci categorie")
                     SortMenu(selection: $sort, options: ["Predefinito", "Nome (A-Z)", "Aggiunti di recente", "Voto"])
                     RefreshButton(kind: .vod) { await load(force: true) }
                 }
@@ -84,6 +93,10 @@ struct MoviesView: View {
             if case .loaded = state { Task { await load() } }
         }
         .onChange(of: hidden) { h in if let c = selectedCat, h.contains(c) { selectedCat = nil } }
+        .sheet(isPresented: $showCategoryManager) {
+            CategoryManagerView(kind: .vod, categories: cats)
+                .environmentObject(app)
+        }
     }
 
     /// Prima la copia salvata (subito), poi, se è vecchia, l'aggiornamento dal server.

@@ -11,6 +11,8 @@ struct GuideView: View {
 
     @State private var slot: Slot = .now
     @State private var detail: XtreamLiveStream?
+    @State private var reminderDenied = false
+    @ObservedObject private var reminders = ReminderManager.shared
 
     enum Slot: Hashable, CaseIterable {
         case now, plus1, plus2, evening, late, tomorrowEvening
@@ -75,6 +77,7 @@ struct GuideView: View {
                             .onTapGesture {
                                 if slot == .now { onPlay(ch) } else { detail = ch }
                             }
+                            .contextMenu { rowMenu(ch, at: when, now: ctx.date) }
                     }
                     .listStyle(.plain)
                 }
@@ -83,7 +86,8 @@ struct GuideView: View {
         .navigationTitle("Guida TV")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .navigationBarTrailing) {
+            ToolbarItemGroup(placement: .navigationBarTrailing) {
+                ReminderLeadMenu()
                 if app.epgLoading {
                     ProgressView()
                 } else {
@@ -94,6 +98,51 @@ struct GuideView: View {
         }
         .sheet(item: $detail) { ch in ChannelSheet(channel: ch) }
         .task { app.ensureEPG() }
+        .onAppear { reminders.pruneExpired() }
+        .reminderDeniedAlert($reminderDenied)
+    }
+
+    // Menu contestuale: guarda, guida del canale, promemoria (programma mostrato e successivo).
+    @ViewBuilder
+    private func rowMenu(_ ch: XtreamLiveStream, at when: Date, now: Date) -> some View {
+        let p = app.epg.current(for: ch.epgChannelId, at: when)
+        let next = app.epg.next(for: ch.epgChannelId, at: when)
+        if slot == .now {
+            Button { onPlay(ch) } label: { Label("Guarda", systemImage: "play.fill") }
+        }
+        Button { detail = ch } label: {
+            Label(ch.tvArchive ? "Guida e catchup" : "Guida TV", systemImage: "list.bullet.rectangle")
+        }
+        if let p, p.start > now {
+            reminderMenuButton(ch, p, prefix: "")
+        }
+        if let next, next.start > now, next.id != p?.id {
+            reminderMenuButton(ch, next, prefix: "\(Fmt.clock(next.start)) \(next.title)")
+        }
+    }
+
+    @ViewBuilder
+    private func reminderMenuButton(_ ch: XtreamLiveStream, _ p: EPGProgram, prefix: String) -> some View {
+        let suffix = prefix.isEmpty ? "" : ": " + prefix
+        if reminders.isScheduled(streamId: ch.streamId, start: p.start) {
+            Button { toggleReminder(ch, p) } label: {
+                Label("Annulla promemoria" + suffix, systemImage: "bell.slash")
+            }
+        } else {
+            Button { toggleReminder(ch, p) } label: {
+                Label("Ricordamelo" + suffix, systemImage: "bell")
+            }
+        }
+    }
+
+    private func toggleReminder(_ ch: XtreamLiveStream, _ p: EPGProgram) {
+        let streamId = ch.streamId, name = ch.name
+        let title = p.title, start = p.start
+        Task { @MainActor in
+            let ok = await ReminderManager.shared.toggle(streamId: streamId, channelName: name,
+                                                         title: title, start: start)
+            if !ok { reminderDenied = true }
+        }
     }
 
     private func guideRow(_ ch: XtreamLiveStream, at when: Date, now: Date) -> some View {
@@ -116,7 +165,19 @@ struct GuideView: View {
                 }
             }
             Spacer(minLength: 0)
-            if slot == .now {
+            if let p, p.start > now {
+                // Programma futuro: campanella "Ricordamelo" / "Annulla promemoria".
+                let on = reminders.isScheduled(streamId: ch.streamId, start: p.start)
+                Button { toggleReminder(ch, p) } label: {
+                    Image(systemName: on ? "bell.fill" : "bell")
+                        .font(.title3)
+                        .foregroundStyle(on ? Color.yellow : Color.accentColor)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel(on ? "Annulla promemoria" : "Ricordamelo")
+            } else if slot == .now {
                 Image(systemName: "play.circle.fill").font(.title2).foregroundStyle(Color.accentColor)
             }
         }

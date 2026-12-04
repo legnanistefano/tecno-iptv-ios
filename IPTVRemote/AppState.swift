@@ -338,6 +338,7 @@ final class AppState: ObservableObject {
     private func loadCatalogDates() {
         catalogUpdated = [:]
         for k in CatalogKind.allCases { if let d = fileDate(k) { catalogUpdated[k] = d } }
+        reloadAccountLists()     // recenti e categorie personalizzate dell'account attivo
     }
 
     private func resetCaches() {
@@ -557,6 +558,119 @@ final class AppState: ObservableObject {
 
     private func persistAccounts() {
         if let d = try? JSONEncoder().encode(savedAccounts) { Keychain.save(d, key: "xtream.accounts") }
+    }
+
+    // MARK: - liste personali per account (canali recenti, categorie nascoste e ordinate)
+
+    /// Canali aperti di recente (dal più recente, max 20), salvati per account.
+    @Published private(set) var recentChannelIDs: [String] = []
+    /// Categorie nascoste a mano dall'utente, per tipo di lista.
+    @Published private(set) var userHiddenCats: [CatalogKind: Set<String>] = [:]
+    /// Ordine personalizzato delle categorie (id), per tipo di lista. Assente = ordine del fornitore.
+    @Published private(set) var categoryOrder: [CatalogKind: [String]] = [:]
+    /// Canale da aprire nella scheda Live TV (tocco su un promemoria).
+    @Published var pendingLiveStreamID: String?
+
+    private static let maxRecentChannels = 20
+
+    /// Chiave dell'account attivo (server+utente, senza password): la stessa della cache del catalogo.
+    private var listScope: String {
+        guard let acc = account else { return "nessuno" }
+        let raw = Data("\(acc.server.lowercased())|\(acc.username)".utf8)
+        return String(SHA256.hash(data: raw).map { String(format: "%02x", $0) }.joined().prefix(16))
+    }
+
+    private var recentKey: String { "recentChannels.\(listScope)" }
+    private func hiddenKey(_ kind: CatalogKind) -> String { "hiddenCats.\(listScope).\(kind.rawValue)" }
+    private func orderKey(_ kind: CatalogKind) -> String { "catOrder.\(listScope).\(kind.rawValue)" }
+
+    /// Ricarica recenti e categorie personalizzate quando cambia l'account.
+    private func reloadAccountLists() {
+        recentChannelIDs = defaults.stringArray(forKey: recentKey) ?? []
+        var hidden: [CatalogKind: Set<String>] = [:]
+        var order: [CatalogKind: [String]] = [:]
+        for k in CatalogKind.allCases {
+            let h = defaults.stringArray(forKey: hiddenKey(k)) ?? []
+            if !h.isEmpty { hidden[k] = Set(h) }
+            let o = defaults.stringArray(forKey: orderKey(k)) ?? []
+            if !o.isEmpty { order[k] = o }
+        }
+        userHiddenCats = hidden
+        categoryOrder = order
+    }
+
+    /// Da chiamare quando parte un canale: lo porta in cima ai "Visti di recente".
+    func noteRecentChannel(_ streamId: String) {
+        guard !streamId.isEmpty else { return }
+        var list = recentChannelIDs.filter { $0 != streamId }
+        list.insert(streamId, at: 0)
+        if list.count > Self.maxRecentChannels { list = Array(list.prefix(Self.maxRecentChannels)) }
+        guard list != recentChannelIDs else { return }
+        recentChannelIDs = list
+        defaults.set(list, forKey: recentKey)
+    }
+
+    func removeRecentChannel(_ streamId: String) {
+        guard recentChannelIDs.contains(streamId) else { return }
+        recentChannelIDs.removeAll { $0 == streamId }
+        defaults.set(recentChannelIDs, forKey: recentKey)
+    }
+
+    /// Categorie da escludere adesso: quelle nascoste dal controllo genitori
+    /// più quelle nascoste a mano dall'utente.
+    func excludedCategoryIDs(_ cats: [XtreamCategory], kind: CatalogKind) -> Set<String> {
+        hiddenCategoryIDs(cats).union(userHiddenCats[kind] ?? [])
+    }
+
+    func isCategoryUserHidden(_ id: String, kind: CatalogKind) -> Bool {
+        userHiddenCats[kind]?.contains(id) ?? false
+    }
+
+    func setCategory(_ id: String, hidden: Bool, kind: CatalogKind) {
+        var set = userHiddenCats[kind] ?? []
+        if hidden { set.insert(id) } else { set.remove(id) }
+        userHiddenCats[kind] = set.isEmpty ? nil : set
+        if set.isEmpty { defaults.removeObject(forKey: hiddenKey(kind)) }
+        else { defaults.set(Array(set), forKey: hiddenKey(kind)) }
+    }
+
+    /// "Mostra tutte": nessuna categoria nascosta a mano.
+    func showAllCategories(_ kind: CatalogKind) {
+        userHiddenCats[kind] = nil
+        defaults.removeObject(forKey: hiddenKey(kind))
+    }
+
+    /// Categorie nell'ordine scelto dall'utente; quelle nuove (mai riordinate)
+    /// restano in fondo nell'ordine del fornitore.
+    func orderedCategories(_ cats: [XtreamCategory], kind: CatalogKind) -> [XtreamCategory] {
+        guard let order = categoryOrder[kind], !order.isEmpty else { return cats }
+        let pos = Dictionary(order.enumerated().map { ($0.element, $0.offset) }, uniquingKeysWith: { a, _ in a })
+        return cats.enumerated()
+            .sorted { a, b in
+                let pa = pos[a.element.id] ?? Int.max
+                let pb = pos[b.element.id] ?? Int.max
+                return pa != pb ? pa < pb : a.offset < b.offset
+            }
+            .map { $0.element }
+    }
+
+    /// Salva il nuovo ordine delle categorie mostrate (`shownIDs`); quelle non mostrate
+    /// (es. bloccate dal controllo genitori) mantengono la loro posizione.
+    func setCategoryOrder(shownIDs: [String], allCategories: [XtreamCategory], kind: CatalogKind) {
+        let full = orderedCategories(allCategories, kind: kind).map { $0.id }
+        let shown = Set(shownIDs)
+        var it = shownIDs.makeIterator()
+        var merged = full.map { shown.contains($0) ? (it.next() ?? $0) : $0 }
+        // Id mostrati ma assenti dalla lista completa (non dovrebbe succedere): in coda.
+        while let extra = it.next() { merged.append(extra) }
+        categoryOrder[kind] = merged
+        defaults.set(merged, forKey: orderKey(kind))
+    }
+
+    /// "Ripristina ordine": torna all'ordine del fornitore.
+    func resetCategoryOrder(_ kind: CatalogKind) {
+        categoryOrder[kind] = nil
+        defaults.removeObject(forKey: orderKey(kind))
     }
 
     // MARK: - persistenza

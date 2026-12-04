@@ -13,10 +13,23 @@ struct LiveTVView: View {
     @State private var sheetChannel: XtreamLiveStream?
     @State private var launch: LiveLaunch?
     @State private var now = Date()
+    @State private var showCategoryManager = false
+    @State private var openingPending = false
     @AppStorage("sortLive") private var sort = 0
 
-    private var hidden: Set<String> { app.hiddenCategoryIDs(cats) }
-    private var visibleCats: [XtreamCategory] { cats.filter { !hidden.contains($0.id) } }
+    /// Categorie escluse: controllo genitori + nascoste a mano.
+    private var hidden: Set<String> { app.excludedCategoryIDs(cats, kind: .live) }
+    private var visibleCats: [XtreamCategory] {
+        let h = hidden
+        return app.orderedCategories(cats, kind: .live).filter { !h.contains($0.id) }
+    }
+
+    /// Tutti i canali visibili (senza filtri di categoria/ricerca/preferiti), ordinati.
+    private var allVisible: [XtreamLiveStream] {
+        let h = hidden
+        let list = items.filter { !h.contains($0.categoryId ?? "") }
+        return sort == 1 ? CatalogSort.byName(list) { $0.name } : list
+    }
 
     private var filtered: [XtreamLiveStream] {
         let h = hidden
@@ -27,6 +40,21 @@ struct LiveTVView: View {
             (search.isEmpty || ch.name.localizedCaseInsensitiveContains(search))
         }
         return sort == 1 ? CatalogSort.byName(list) { $0.name } : list
+    }
+
+    /// "Visti di recente": solo senza filtri attivi.
+    private var showRecents: Bool { selectedCat == nil && search.isEmpty && !onlyFav }
+
+    private var recentChannels: [XtreamLiveStream] {
+        let ids = app.recentChannelIDs
+        guard !ids.isEmpty else { return [] }
+        let h = hidden
+        let wanted = Set(ids)
+        var byId: [String: XtreamLiveStream] = [:]
+        for ch in items where wanted.contains(ch.streamId) && byId[ch.streamId] == nil {
+            byId[ch.streamId] = ch
+        }
+        return ids.compactMap { byId[$0] }.filter { !h.contains($0.categoryId ?? "") }
     }
 
     var body: some View {
@@ -42,20 +70,7 @@ struct LiveTVView: View {
                             FavFilterButton(on: $onlyFav)
                         }
                         CatalogStatusLine(kind: .live, count: filtered.count, noun: "canali")
-                        List(filtered) { ch in
-                            row(ch)
-                                .contentShape(Rectangle())
-                                .onTapGesture { play(ch) }      // tocco = parte subito
-                                .contextMenu {
-                                    Button { play(ch) } label: { Label("Guarda", systemImage: "play.fill") }
-                                    Button { sheetChannel = ch } label: {
-                                        Label(ch.tvArchive ? "Guida e catchup" : "Guida TV", systemImage: "list.bullet.rectangle")
-                                    }
-                                    favButton("live", ch.streamId, ch.name)
-                                }
-                        }
-                        .listStyle(.plain)
-                        .refreshable { await load(force: true) }
+                        channelList
                     }
                 }
             }
@@ -69,6 +84,10 @@ struct LiveTVView: View {
                         Image(systemName: "list.bullet.rectangle")
                     }
                     .accessibilityLabel("Guida TV")
+                    Button { showCategoryManager = true } label: {
+                        Image(systemName: "slider.horizontal.3")
+                    }
+                    .accessibilityLabel("Gestisci categorie")
                     SortMenu(selection: $sort, options: ["Ordine del fornitore", "Nome (A-Z)"])
                     RefreshButton(kind: .live) { await load(force: true) }
                 }
@@ -82,11 +101,89 @@ struct LiveTVView: View {
         }
         .onReceive(Timer.publish(every: 60, on: .main, in: .common).autoconnect()) { now = $0 }
         .onChange(of: hidden) { h in if let c = selectedCat, h.contains(c) { selectedCat = nil } }
+        // Tocco su un promemoria: apri quel canale (anche se la lista non è ancora caricata).
+        .onReceive(app.$pendingLiveStreamID) { id in
+            if id != nil { Task { await openPending() } }
+        }
         .sheet(item: $sheetChannel) { ch in ChannelSheet(channel: ch) }
+        .sheet(isPresented: $showCategoryManager) {
+            CategoryManagerView(kind: .live, categories: cats)
+                .environmentObject(app)
+        }
         .fullScreenCover(item: $launch) { l in
             PlayerView(url: l.url, title: l.channels[l.index].name, live: true,
                        channels: l.channels, channelIndex: l.index)
         }
+    }
+
+    private var channelList: some View {
+        List {
+            if showRecents && !recentChannels.isEmpty {
+                Section {
+                    recentsRow
+                } header: {
+                    Text("Visti di recente")
+                }
+                Section {
+                    channelRows
+                } header: {
+                    Text("Tutti i canali")
+                }
+            } else {
+                channelRows
+            }
+        }
+        .listStyle(.plain)
+        .refreshable { await load(force: true) }
+    }
+
+    private var channelRows: some View {
+        ForEach(filtered) { ch in
+            row(ch)
+                .contentShape(Rectangle())
+                .onTapGesture { play(ch) }      // tocco = parte subito
+                .contextMenu {
+                    Button { play(ch) } label: { Label("Guarda", systemImage: "play.fill") }
+                    Button { sheetChannel = ch } label: {
+                        Label(ch.tvArchive ? "Guida e catchup" : "Guida TV", systemImage: "list.bullet.rectangle")
+                    }
+                    favButton("live", ch.streamId, ch.name)
+                }
+        }
+    }
+
+    /// Fila orizzontale compatta dei canali visti di recente (logo + nome).
+    private var recentsRow: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(alignment: .top, spacing: 12) {
+                ForEach(recentChannels) { ch in
+                    VStack(spacing: 4) {
+                        Poster(url: ch.icon, width: 64, height: 64, corner: 12, contentMode: .fit)
+                        Text(ch.name)
+                            .font(.caption2)
+                            .lineLimit(1)
+                            .frame(width: 72)
+                    }
+                    .contentShape(Rectangle())
+                    // Parte nel contesto della lista completa (zapping su tutti i canali).
+                    .onTapGesture { play(ch, in: allVisible) }
+                    .contextMenu {
+                        Button { play(ch, in: allVisible) } label: { Label("Guarda", systemImage: "play.fill") }
+                        Button { sheetChannel = ch } label: {
+                            Label(ch.tvArchive ? "Guida e catchup" : "Guida TV", systemImage: "list.bullet.rectangle")
+                        }
+                        Button(role: .destructive) { app.removeRecentChannel(ch.streamId) } label: {
+                            Label("Togli dai recenti", systemImage: "clock.badge.xmark")
+                        }
+                    }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityAddTraits(.isButton)
+                }
+            }
+            .padding(.horizontal)
+            .padding(.vertical, 6)
+        }
+        .listRowInsets(EdgeInsets())
     }
 
     private func row(_ ch: XtreamLiveStream) -> some View {
@@ -123,10 +220,44 @@ struct LiveTVView: View {
     }
 
     private func play(_ ch: XtreamLiveStream) {
-        let list = filtered
+        play(ch, in: filtered)
+    }
+
+    /// Avvia `ch` con `list` come lista per lo zapping.
+    private func play(_ ch: XtreamLiveStream, in list: [XtreamLiveStream]) {
         guard let i = list.firstIndex(where: { $0.id == ch.id }),
               let url = app.client?.playbackURL(live: ch) else { return }
+        app.noteRecentChannel(ch.streamId)
         launch = LiveLaunch(url: url, channels: list, index: i)
+    }
+
+    /// Apre il canale richiesto da un promemoria (`app.pendingLiveStreamID`).
+    private func openPending() async {
+        guard !openingPending, app.pendingLiveStreamID != nil else { return }
+        openingPending = true
+        defer { openingPending = false }
+        // Lista non ancora pronta: basta la copia salvata (niente attese di rete).
+        if items.isEmpty, let r = try? await app.live() {
+            cats = r.cats; items = r.items
+            state = .loaded(())
+        }
+        guard let id = app.pendingLiveStreamID else { return }
+        app.pendingLiveStreamID = nil
+        // Un altro canale già aperto da questa scheda: chiudilo prima.
+        if launch != nil {
+            launch = nil
+            try? await Task.sleep(nanoseconds: 700_000_000)
+        }
+        let all = allVisible
+        if let ch = all.first(where: { $0.streamId == id }) {
+            play(ch, in: all)
+        } else if let ch = items.first(where: { $0.streamId == id }),
+                  !app.hiddenCategoryIDs(cats).contains(ch.categoryId ?? "") {
+            // Canale in una categoria nascosta a mano: si apre da solo (mai se bloccato dal PIN).
+            play(ch, in: [ch])
+        }
+        // Arrivato un altro promemoria nel frattempo: gestiscilo appena finito questo.
+        if app.pendingLiveStreamID != nil { Task { await openPending() } }
     }
 
     /// Prima la copia salvata (subito), poi, se è vecchia, l'aggiornamento dal server.
@@ -194,6 +325,8 @@ struct ChannelSheet: View {
     @State private var playURL: URL?
     @State private var playTitle = ""
     @State private var playingCatchup = false
+    @State private var reminderDenied = false
+    @ObservedObject private var reminders = ReminderManager.shared
 
     private var now: Date { Date() }
     private var current: [XtreamEPGEntry] { epg.filter { $0.start <= now && $0.stop > now } }
@@ -223,7 +356,16 @@ struct ChannelSheet: View {
                         Section("In onda") { epgRow(c) }
                     }
                     if !upcoming.isEmpty {
-                        Section("A seguire") { ForEach(upcoming) { epgRow($0) } }
+                        Section("A seguire") {
+                            ForEach(upcoming) { e in
+                                HStack(alignment: .top) {
+                                    epgRow(e)
+                                    Spacer(minLength: 8)
+                                    reminderBell(e)
+                                }
+                                .contextMenu { reminderMenuButton(e) }
+                            }
+                        }
                     }
                     if channel.tvArchive && !past.isEmpty {
                         Section("Catchup (rivedi)") {
@@ -250,8 +392,13 @@ struct ChannelSheet: View {
             }
             .navigationTitle(channel.name)
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Chiudi") { dismiss() } } }
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Chiudi") { dismiss() } }
+                ToolbarItem(placement: .primaryAction) { ReminderLeadMenu() }
+            }
             .task { await loadEPG() }
+            .onAppear { reminders.pruneExpired() }
+            .reminderDeniedAlert($reminderDenied)
             .fullScreenCover(item: $playURL) { url in
                 PlayerView(url: url, title: playTitle, live: !playingCatchup)
             }
@@ -268,8 +415,40 @@ struct ChannelSheet: View {
         }
     }
 
+    // Campanella dei programmi futuri: tocco = "Ricordamelo" / "Annulla promemoria".
+    private func reminderBell(_ e: XtreamEPGEntry) -> some View {
+        let on = reminders.isScheduled(streamId: channel.streamId, start: e.start)
+        return Button { toggleReminder(e) } label: {
+            Image(systemName: on ? "bell.fill" : "bell")
+                .foregroundStyle(on ? Color.yellow : Color.accentColor)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+        .accessibilityLabel(on ? "Annulla promemoria" : "Ricordamelo")
+    }
+
+    @ViewBuilder private func reminderMenuButton(_ e: XtreamEPGEntry) -> some View {
+        if reminders.isScheduled(streamId: channel.streamId, start: e.start) {
+            Button { toggleReminder(e) } label: { Label("Annulla promemoria", systemImage: "bell.slash") }
+        } else {
+            Button { toggleReminder(e) } label: { Label("Ricordamelo", systemImage: "bell") }
+        }
+    }
+
+    private func toggleReminder(_ e: XtreamEPGEntry) {
+        let streamId = channel.streamId, name = channel.name
+        let title = e.title, start = e.start
+        Task { @MainActor in
+            let ok = await ReminderManager.shared.toggle(streamId: streamId, channelName: name,
+                                                         title: title, start: start)
+            if !ok { reminderDenied = true }
+        }
+    }
+
     private func playLive() {
         guard let url = app.client?.playbackURL(live: channel) else { return }
+        app.noteRecentChannel(channel.streamId)
         playingCatchup = false
         playTitle = channel.name; playURL = url
     }

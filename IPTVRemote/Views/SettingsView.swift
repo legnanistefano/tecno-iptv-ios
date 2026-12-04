@@ -124,6 +124,7 @@ struct SettingsView: View {
 /// Sezione "VPN": stato, controllo prima di guardare e come attivarla.
 struct VPNSettingsSection: View {
     @ObservedObject private var vpn = VPNMonitor.shared
+    @State private var diag = ""
 
     var body: some View {
         Section {
@@ -136,10 +137,15 @@ struct VPNSettingsSection: View {
                         .foregroundStyle(.red)
                 }
                 Spacer()
-                Button { vpn.refresh() } label: { Image(systemName: "arrow.clockwise") }
+                Button { vpn.refresh(); diag = VPNMonitor.diagnostics() } label: { Image(systemName: "arrow.clockwise") }
                     .buttonStyle(.borderless)
                     .accessibilityLabel("Ricontrolla la VPN")
             }
+            Text(diag)
+                .font(.caption2.monospaced())
+                .foregroundStyle(.secondary)
+                .onAppear { diag = VPNMonitor.diagnostics() }
+                .onChange(of: vpn.isActive) { _ in diag = VPNMonitor.diagnostics() }
 
             Picker("Controllo prima di guardare", selection: $vpn.mode) {
                 ForEach(VPNCheckMode.allCases) { m in Text(m.label).tag(m) }

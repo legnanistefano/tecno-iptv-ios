@@ -39,14 +39,8 @@ enum VPNActivationMethod: Int, CaseIterable, Identifiable {
 /// Rileva se una VPN è attiva e permette di accenderla.
 ///
 /// Euristica di rilevamento (iOS non offre un'API pubblica "la VPN è accesa?"):
-/// 1. impostazioni proxy di sistema: con una VPN attiva il dizionario `__SCOPED__`
-///    di `CFNetworkCopySystemProxySettings()` contiene un'interfaccia
-///    tap/tun/ppp/ipsec/utun;
-/// 2. interfacce di rete (`getifaddrs`): un'interfaccia utun*/ipsec*/ppp*/tap*/tun*
-///    accesa (IFF_UP|IFF_RUNNING) con un indirizzo IPv4. Le utun di sistema
-///    (iCloud, Handoff…) di solito hanno solo un IPv6 link-local, il tunnel di
-///    OpenVPN invece riceve un IPv4.
-/// Basta una delle due per considerare la VPN attiva.
+/// un'interfaccia tunnel (utun/tun/tap/ppp) accesa con un indirizzo IPv4 non
+/// link-local, come quella che crea OpenVPN Connect.
 /// Lo stato si ricontrolla a ogni cambio di rete (NWPathMonitor), al ritorno
 /// in primo piano dell'app e periodicamente mentre è visibile `VPNGateView`.
 @MainActor
@@ -194,31 +188,32 @@ final class VPNMonitor: ObservableObject {
 
     // MARK: - Rilevamento
 
-    /// true se una delle due euristiche vede una VPN attiva.
+    /// true se c'è un tunnel VPN con un indirizzo IPv4 vero.
+    /// (Il controllo su `__SCOPED__` delle impostazioni proxy è stato tolto: su iOS
+    /// recenti elenca le utun di sistema anche senza VPN e dava "attiva" per errore.)
     nonisolated static func detect() -> Bool {
-        scopedProxyHasTunnel() || tunnelInterfaceHasIPv4()
+        !tunnelAddresses().isEmpty
     }
 
-    /// Chiavi di `__SCOPED__` nelle impostazioni proxy di sistema (es. "utun3", "ipsec0").
-    nonisolated private static func scopedProxyHasTunnel() -> Bool {
-        guard let cf = CFNetworkCopySystemProxySettings()?.takeRetainedValue(),
-              let settings = (cf as NSDictionary) as? [String: Any],
-              let scoped = settings["__SCOPED__"] as? [String: Any] else { return false }
-        let markers = ["tap", "tun", "ppp", "ipsec", "utun"]
-        return scoped.keys.contains { key in
-            let k = key.lowercased()
-            return markers.contains { k.contains($0) }
-        }
+    /// Testo per le Impostazioni: cosa vede il rilevamento (utile se sbaglia).
+    nonisolated static func diagnostics() -> String {
+        let t = tunnelAddresses()
+        return t.isEmpty ? "Nessun tunnel VPN rilevato"
+                         : "Tunnel: " + t.map { "\($0.name) \($0.ip)" }.joined(separator: ", ")
     }
 
-    /// Interfaccia tunnel accesa e in funzione con un indirizzo IPv4.
-    nonisolated private static func tunnelInterfaceHasIPv4() -> Bool {
+    /// Interfacce tunnel (utun/tun/tap/ppp) accese e in funzione con un IPv4 non
+    /// link-local. Le utun di sistema (iCloud, Handoff, Private Relay) hanno solo
+    /// IPv6; il tunnel di OpenVPN riceve un IPv4 (es. 10.8.0.x). Le ipsec sono
+    /// escluse perché le usano anche le chiamate Wi-Fi dell'operatore.
+    nonisolated private static func tunnelAddresses() -> [(name: String, ip: String)] {
         var ifaddr: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return false }
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return [] }
         defer { freeifaddrs(ifaddr) }
 
-        let prefixes = ["utun", "ipsec", "ppp", "tap", "tun"]
+        let prefixes = ["utun", "ppp", "tap", "tun"]
         let wanted = Int32(IFF_UP | IFF_RUNNING)
+        var found: [(name: String, ip: String)] = []
         var cursor: UnsafeMutablePointer<ifaddrs>? = first
         while let p = cursor {
             let ifa = p.pointee
@@ -227,9 +222,15 @@ final class VPNMonitor: ObservableObject {
             let flags = Int32(bitPattern: ifa.ifa_flags)
             guard flags & wanted == wanted else { continue }
             let name = String(cString: ifa.ifa_name).lowercased()
-            if prefixes.contains(where: { name.hasPrefix($0) }) { return true }
+            guard prefixes.contains(where: { name.hasPrefix($0) }) else { continue }
+            var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            guard getnameinfo(addr, socklen_t(addr.pointee.sa_len), &host, socklen_t(host.count),
+                              nil, 0, NI_NUMERICHOST) == 0 else { continue }
+            let ip = String(cString: host)
+            if ip.hasPrefix("169.254.") || ip == "0.0.0.0" { continue }   // link-local / vuoto
+            found.append((name, ip))
         }
-        return false
+        return found
     }
 }
 

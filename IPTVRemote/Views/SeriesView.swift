@@ -26,13 +26,14 @@ struct SeriesView: View {
             Group {
                 switch state {
                 case .loading, .idle: StatusView(message: "Carico le serie…")
-                case .failed(let m): StatusView(message: m, isError: true) { Task { await load() } }
+                case .failed(let m): StatusView(message: m, isError: true) { Task { await load(force: true) } }
                 case .loaded:
                     VStack(spacing: 0) {
                         HStack {
                             CategoryChips(categories: cats, selected: $selectedCat)
                             FavFilterButton(on: $onlyFav)
                         }
+                        CatalogStatusLine(kind: .series, count: filtered.count, noun: "serie")
                         ScrollView {
                             LazyVGrid(columns: colsGrid, spacing: 14) {
                                 ForEach(filtered) { s in
@@ -45,27 +46,41 @@ struct SeriesView: View {
                             }
                             .padding(.horizontal)
                         }
+                        .refreshable { await load(force: true) }
                     }
                 }
             }
             .navigationTitle("Serie")
             .searchable(text: $search, prompt: "Cerca una serie")
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    RefreshButton(kind: .series) { await load(force: true) }
+                }
+            }
+            .settingsToolbar()
         }
         .task { if case .idle = state { await load() } }
     }
 
-    private func load() async {
-        state = .loading
+    /// Prima la copia salvata (subito), poi, se è vecchia, l'aggiornamento dal server.
+    private func load(force: Bool = false) async {
+        if items.isEmpty { state = .loading }
         do {
-            let r = try await app.seriesCatalog()
+            let r = try await app.seriesCatalog(force: force)
             cats = r.cats; items = r.items
             state = .loaded(())
-        } catch { state = .failed(errorText(error)) }
+            if !force && app.isStale(.series), let n = try? await app.seriesCatalog(force: true) {
+                cats = n.cats; items = n.items
+            }
+        } catch {
+            if items.isEmpty { state = .failed(errorText(error)) }
+        }
     }
 }
 
 struct SeriesDetailView: View {
     @EnvironmentObject var app: AppState
+    @EnvironmentObject var downloads: DownloadManager
     let series: XtreamSeries
 
     @State private var episodes: [XtreamEpisode] = []
@@ -102,9 +117,11 @@ struct SeriesDetailView: View {
                                             }
                                         }
                                         Spacer()
+                                        episodeStatus(ep)
                                         Image(systemName: "play.circle").foregroundStyle(Color.accentColor)
                                     }
                                 }
+                                .swipeActions(edge: .trailing) { episodeSwipe(ep) }
                             }
                         }
                     }
@@ -128,10 +145,44 @@ struct SeriesDetailView: View {
     }
 
     private func play(_ ep: XtreamEpisode) {
-        guard let url = app.client?.playbackURL(episode: ep) else { return }
         playTitle = ep.title ?? series.name
         playKey = "ep:\(ep.id)"
+        // Se l'episodio è stato scaricato, riproduci il FILE LOCALE.
+        if let local = downloads.localURL(for: "ep:\(ep.id)") { playURL = local; return }
+        guard let url = app.client?.playbackURL(episode: ep) else { return }
         playURL = url
+    }
+
+    private func startDownload(_ ep: XtreamEpisode) {
+        guard let url = app.client?.playbackURL(episode: ep) else { return }
+        downloads.start(id: "ep:\(ep.id)",
+                        title: ep.title ?? "\(series.name) · Ep. \(ep.episodeNum ?? 0)",
+                        poster: series.cover, remoteURL: url, ext: ep.containerExtension)
+    }
+
+    // Glifo di stato download a destra del titolo episodio.
+    @ViewBuilder private func episodeStatus(_ ep: XtreamEpisode) -> some View {
+        switch downloads.item(id: "ep:\(ep.id)")?.state {
+        case .completed: Image(systemName: "arrow.down.circle.fill").foregroundStyle(.green)
+        case .downloading, .paused, .queued: Image(systemName: "arrow.down.circle").foregroundStyle(.secondary)
+        case .failed: Image(systemName: "exclamationmark.circle").foregroundStyle(.orange)
+        default: EmptyView()
+        }
+    }
+
+    // Azioni "swipe" per scaricare/mettere in pausa/eliminare l'episodio.
+    @ViewBuilder private func episodeSwipe(_ ep: XtreamEpisode) -> some View {
+        let key = "ep:\(ep.id)"
+        switch downloads.item(id: key)?.state {
+        case .completed:
+            Button(role: .destructive) { downloads.remove(id: key) } label: { Label("Elimina", systemImage: "trash") }
+        case .downloading:
+            Button { downloads.pause(id: key) } label: { Label("Pausa", systemImage: "pause") }.tint(.orange)
+        case .paused, .failed:
+            Button { downloads.resume(id: key) } label: { Label("Riprendi", systemImage: "arrow.clockwise") }.tint(.blue)
+        default:
+            Button { startDownload(ep) } label: { Label("Scarica", systemImage: "arrow.down") }.tint(.accentColor)
+        }
     }
 
     private func load() async {

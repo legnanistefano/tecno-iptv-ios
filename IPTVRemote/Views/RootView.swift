@@ -20,6 +20,8 @@ struct RootView: View {
 
 struct MainTabView: View {
     var body: some View {
+        // 5 schede (oltre la 5ª iOS le nasconderebbe in "Altro").
+        // Le Impostazioni si aprono dall'ingranaggio in alto a sinistra.
         TabView {
             LiveTVView()
                 .tabItem { Label("Live TV", systemImage: "tv") }
@@ -29,8 +31,8 @@ struct MainTabView: View {
                 .tabItem { Label("Serie", systemImage: "rectangle.stack") }
             SearchView()
                 .tabItem { Label("Cerca", systemImage: "magnifyingglass") }
-            SettingsView()
-                .tabItem { Label("Impostazioni", systemImage: "gearshape") }
+            DownloadsView()
+                .tabItem { Label("Download", systemImage: "arrow.down.circle") }
         }
     }
 }

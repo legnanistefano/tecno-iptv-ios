@@ -10,6 +10,7 @@ struct SearchView: View {
     @State private var series: [XtreamSeries] = []
     @State private var ready = false
     @State private var sheetChannel: XtreamLiveStream?
+    @State private var launch: LiveLaunch?
 
     private var q: String { query.trimmingCharacters(in: .whitespaces) }
     private var liveHits: [XtreamLiveStream] { q.count < 2 ? [] : live.filter { $0.name.localizedCaseInsensitiveContains(q) }.prefix(50).map { $0 } }
@@ -28,8 +29,16 @@ struct SearchView: View {
                         if !liveHits.isEmpty {
                             Section("Canali") {
                                 ForEach(liveHits) { ch in
-                                    Button { sheetChannel = ch } label: {
-                                        Label(ch.name, systemImage: "tv").lineLimit(1)
+                                    Button { play(ch) } label: {
+                                        HStack(spacing: 10) {
+                                            Poster(url: ch.icon, width: 36, height: 36, corner: 6, contentMode: .fit)
+                                            Text(ch.name).lineLimit(1)
+                                        }
+                                    }
+                                    .contextMenu {
+                                        Button { sheetChannel = ch } label: {
+                                            Label("Guida TV", systemImage: "list.bullet.rectangle")
+                                        }
                                     }
                                 }
                             }
@@ -61,9 +70,21 @@ struct SearchView: View {
             }
             .navigationTitle("Cerca")
             .searchable(text: $query, prompt: "Canali, film, serie")
+            .settingsToolbar()
         }
         .task { await prepare() }
         .sheet(item: $sheetChannel) { ch in ChannelSheet(channel: ch) }
+        .fullScreenCover(item: $launch) { l in
+            PlayerView(url: l.url, title: l.channels[l.index].name, live: true,
+                       channels: l.channels, channelIndex: l.index)
+        }
+    }
+
+    private func play(_ ch: XtreamLiveStream) {
+        let list = liveHits
+        guard let i = list.firstIndex(where: { $0.id == ch.id }),
+              let url = app.client?.playbackURL(live: ch) else { return }
+        launch = LiveLaunch(url: url, channels: list, index: i)
     }
 
     private func prepare() async {

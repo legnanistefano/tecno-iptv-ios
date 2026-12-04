@@ -80,7 +80,9 @@ public actor XtreamClient {
 
     // MARK: - rete
 
-    private func get<T: Decodable>(_ type: T.Type, action: String, params: [String: String] = [:]) async throws -> T {
+    /// Risposta grezza (JSON) di player_api.php: l'app la salva su disco così le
+    /// liste si aprono subito al riavvio, e la decodifica con gli stessi modelli.
+    public func rawData(action: String, params: [String: String] = [:]) async throws -> Data {
         guard let url = apiURL(action, params) else { throw XtreamError.badURL }
         let data: Data, response: URLResponse
         do { (data, response) = try await session.data(from: url) }
@@ -88,6 +90,11 @@ public actor XtreamClient {
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             throw XtreamError.http(http.statusCode)
         }
+        return data
+    }
+
+    private func get<T: Decodable>(_ type: T.Type, action: String, params: [String: String] = [:]) async throws -> T {
+        let data = try await rawData(action: action, params: params)
         do { return try JSONDecoder().decode(T.self, from: data) }
         catch { throw XtreamError.decoding(error) }
     }

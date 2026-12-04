@@ -79,7 +79,7 @@ public struct XtreamServerInfo: Decodable {
 
 // MARK: - Categorie
 
-public struct XtreamCategory: Decodable, Identifiable {
+public struct XtreamCategory: Decodable, Identifiable, Sendable {
     public let id: String
     public let name: String
     public let parentId: Int?
@@ -99,7 +99,7 @@ public struct XtreamCategory: Decodable, Identifiable {
 
 // MARK: - Canali live
 
-public struct XtreamLiveStream: Decodable, Identifiable {
+public struct XtreamLiveStream: Decodable, Identifiable, Sendable {
     public let streamId: String
     public let name: String
     public let icon: String?
@@ -139,7 +139,7 @@ public struct XtreamLiveStream: Decodable, Identifiable {
 
 // MARK: - Film (VOD)
 
-public struct XtreamVODStream: Decodable, Identifiable {
+public struct XtreamVODStream: Decodable, Identifiable, Sendable {
     public let streamId: String
     public let name: String
     public let icon: String?
@@ -175,7 +175,7 @@ public struct XtreamVODStream: Decodable, Identifiable {
 
 // MARK: - Serie TV
 
-public struct XtreamSeries: Decodable, Identifiable {
+public struct XtreamSeries: Decodable, Identifiable, Sendable {
     public let seriesId: String
     public let name: String
     public let cover: String?

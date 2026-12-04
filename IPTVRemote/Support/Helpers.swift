@@ -60,7 +60,7 @@ struct Poster: View {
         AsyncImage(url: url.flatMap { URL(string: $0) }) { phase in
             switch phase {
             case .success(let img):
-                img.resizable().aspectRatio(contentMode: contentMode)
+                img.resizable().interpolation(.high).aspectRatio(contentMode: contentMode)
             default:
                 Color.secondary.opacity(0.15)
                     .overlay(Image(systemName: "tv").foregroundStyle(.secondary))
@@ -89,4 +89,84 @@ struct StatusView: View {
         .padding()
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
+}
+
+/// Riga "Aggiornata 2 ore fa · 1.234 canali" sotto i filtri delle liste.
+struct CatalogStatusLine: View {
+    @EnvironmentObject var app: AppState
+    let kind: CatalogKind
+    let count: Int
+    let noun: String
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 30)) { ctx in
+            HStack(spacing: 6) {
+                if app.refreshing.contains(kind) {
+                    ProgressView().controlSize(.mini)
+                    Text("Aggiornamento in corso…")
+                } else if let d = app.catalogUpdated[kind] {
+                    Image(systemName: "clock.arrow.circlepath")
+                    Text("Aggiornata \(Fmt.ago(d, now: ctx.date))")
+                }
+                if app.refreshFailed.contains(kind) && !app.refreshing.contains(kind) {
+                    Text("· aggiornamento non riuscito").foregroundStyle(.orange)
+                }
+                Spacer(minLength: 4)
+                Text("\(count) \(noun)")
+            }
+            .font(.caption2)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .padding(.horizontal)
+            .padding(.bottom, 4)
+        }
+    }
+}
+
+/// Pulsante ↻ della barra in alto: riscarica la lista dal server.
+struct RefreshButton: View {
+    @EnvironmentObject var app: AppState
+    let kind: CatalogKind
+    let action: () async -> Void
+
+    var body: some View {
+        Button {
+            Task { await action() }
+        } label: {
+            if app.refreshing.contains(kind) {
+                ProgressView()
+            } else {
+                Image(systemName: "arrow.clockwise")
+            }
+        }
+        .disabled(app.refreshing.contains(kind))
+        .accessibilityLabel("Aggiorna lista")
+    }
+}
+
+/// Ingranaggio in alto a sinistra che apre le Impostazioni (le schede in basso
+/// sono 5: Live, Film, Serie, Cerca, Download).
+struct SettingsToolbar: ViewModifier {
+    @EnvironmentObject var app: AppState
+    @EnvironmentObject var downloads: DownloadManager
+    @State private var show = false
+
+    func body(content: Content) -> some View {
+        content
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button { show = true } label: { Image(systemName: "gearshape") }
+                        .accessibilityLabel("Impostazioni")
+                }
+            }
+            .sheet(isPresented: $show) {
+                SettingsView(showsClose: true)
+                    .environmentObject(app)
+                    .environmentObject(downloads)
+            }
+    }
+}
+
+extension View {
+    func settingsToolbar() -> some View { modifier(SettingsToolbar()) }
 }

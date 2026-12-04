@@ -46,6 +46,32 @@ jobs:
           otool -hv "$BIN" 2>/dev/null | head -6 || true
           echo "========================================"
 
+      - name: Alleggerisci MobileVLCKit (solo arm64)
+        run: |
+          set -eo pipefail
+          FW=Vendor/MobileVLCKit.xcframework
+          SLICE=$(find "$FW" -maxdepth 1 -type d -name 'ios-arm64*' | grep -v -i simulator | head -1)
+          BIN="$SLICE/MobileVLCKit.framework/MobileVLCKit"
+          echo "== PRIMA =="; lipo -info "$BIN"; ls -lh "$BIN"
+          # iPhone 16 Pro (e ogni iPhone da iOS 16) e' solo arm64: via armv7/armv7s.
+          if lipo -archs "$BIN" | grep -qiE 'armv7'; then
+            lipo "$BIN" -thin arm64 -output "$BIN.thin"
+            mv "$BIN.thin" "$BIN"
+            rm -rf "$SLICE/MobileVLCKit.framework/_CodeSignature"
+          fi
+          echo "== DOPO =="; lipo -info "$BIN"; ls -lh "$BIN"
+          PLIST="$FW/Info.plist"
+          n=$(/usr/libexec/PlistBuddy -c 'Print :AvailableLibraries' "$PLIST" | grep -c 'LibraryIdentifier' || true)
+          for ((i=0; i<n; i++)); do
+            ID=$(/usr/libexec/PlistBuddy -c "Print :AvailableLibraries:$i:LibraryIdentifier" "$PLIST")
+            if [ "$ID" = "$(basename "$SLICE")" ]; then
+              /usr/libexec/PlistBuddy -c "Delete :AvailableLibraries:$i:SupportedArchitectures" "$PLIST" 2>/dev/null || true
+              /usr/libexec/PlistBuddy -c "Add :AvailableLibraries:$i:SupportedArchitectures array" "$PLIST"
+              /usr/libexec/PlistBuddy -c "Add :AvailableLibraries:$i:SupportedArchitectures:0 string arm64" "$PLIST"
+              echo "Info.plist: $ID -> SupportedArchitectures=[arm64]"
+            fi
+          done
+
       - name: Genera il progetto
         run: xcodegen generate
 
@@ -75,7 +101,16 @@ jobs:
           rm -rf build/Payload build/*.ipa
           mkdir -p build/Payload
           cp -R "$APP_PATH" build/Payload/
-          (cd build && zip -qr Tecno-unsigned.ipa Payload)
+          # Toglie i simboli di debug dal framework VLC incorporato (resta funzionante).
+          VBIN="build/Payload/IPTVRemote.app/Frameworks/MobileVLCKit.framework/MobileVLCKit"
+          if [ -f "$VBIN" ]; then
+            ls -lh "$VBIN"; lipo -info "$VBIN" || true
+            xcrun strip -S -x "$VBIN" -o "$VBIN.stripped" && mv "$VBIN.stripped" "$VBIN" || echo "strip saltato"
+            ls -lh "$VBIN"
+          fi
+          du -sh build/Payload/IPTVRemote.app
+          du -sh build/Payload/IPTVRemote.app/Frameworks/* || true
+          (cd build && zip -qr -9 Tecno-unsigned.ipa Payload)
           ls -lh build/*.ipa
 
       - name: Carica l'artifact IPA

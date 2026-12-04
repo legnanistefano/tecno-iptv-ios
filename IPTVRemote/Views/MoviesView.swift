@@ -26,13 +26,14 @@ struct MoviesView: View {
             Group {
                 switch state {
                 case .loading, .idle: StatusView(message: "Carico i film…")
-                case .failed(let m): StatusView(message: m, isError: true) { Task { await load() } }
+                case .failed(let m): StatusView(message: m, isError: true) { Task { await load(force: true) } }
                 case .loaded:
                     VStack(spacing: 0) {
                         HStack {
                             CategoryChips(categories: cats, selected: $selectedCat)
                             FavFilterButton(on: $onlyFav)
                         }
+                        CatalogStatusLine(kind: .vod, count: filtered.count, noun: "film")
                         ScrollView {
                             LazyVGrid(columns: colsGrid, spacing: 14) {
                                 ForEach(filtered) { m in
@@ -45,22 +46,35 @@ struct MoviesView: View {
                             }
                             .padding(.horizontal)
                         }
+                        .refreshable { await load(force: true) }
                     }
                 }
             }
             .navigationTitle("Film")
             .searchable(text: $search, prompt: "Cerca un film")
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    RefreshButton(kind: .vod) { await load(force: true) }
+                }
+            }
+            .settingsToolbar()
         }
         .task { if case .idle = state { await load() } }
     }
 
-    private func load() async {
-        state = .loading
+    /// Prima la copia salvata (subito), poi, se è vecchia, l'aggiornamento dal server.
+    private func load(force: Bool = false) async {
+        if items.isEmpty { state = .loading }
         do {
-            let r = try await app.vod()
+            let r = try await app.vod(force: force)
             cats = r.cats; items = r.items
             state = .loaded(())
-        } catch { state = .failed(errorText(error)) }
+            if !force && app.isStale(.vod), let n = try? await app.vod(force: true) {
+                cats = n.cats; items = n.items
+            }
+        } catch {
+            if items.isEmpty { state = .failed(errorText(error)) }
+        }
     }
 }
 
@@ -74,7 +88,7 @@ struct PosterCard: View {
         VStack(alignment: .leading, spacing: 6) {
             AsyncImage(url: image.flatMap { URL(string: $0) }) { phase in
                 switch phase {
-                case .success(let img): img.resizable().scaledToFill()
+                case .success(let img): img.resizable().interpolation(.high).scaledToFill()
                 default:
                     Color.secondary.opacity(0.15)
                         .overlay(Image(systemName: "film").foregroundStyle(.secondary))
@@ -94,6 +108,7 @@ struct PosterCard: View {
 // Dettaglio film: trama, metadati, Play con ripresa visione.
 struct MovieDetailView: View {
     @EnvironmentObject var app: AppState
+    @EnvironmentObject var downloads: DownloadManager
     let movie: XtreamVODStream
 
     @State private var info: XtreamVODInfo?
@@ -101,6 +116,7 @@ struct MovieDetailView: View {
     @State private var playURL: URL?
 
     private var resumeKey: String { "movie:\(movie.streamId)" }
+    private var download: DownloadItem? { downloads.item(id: resumeKey) }
 
     var body: some View {
         ScrollView {
@@ -125,10 +141,26 @@ struct MovieDetailView: View {
                     }
                     .buttonStyle(.borderedProminent)
 
+                    downloadButton
+
                     Button { app.toggleFavorite("movie", movie.streamId) } label: {
                         Image(systemName: app.isFavorite("movie", movie.streamId) ? "star.fill" : "star")
                     }
                     .buttonStyle(.bordered)
+                }
+
+                if let d = download, d.state == .downloading || d.state == .paused {
+                    ProgressView(value: max(0, min(d.fractionCompleted, 1))) {
+                        Text(d.state == .paused ? "Download in pausa · \(Int(d.fractionCompleted * 100))%"
+                                                : "Scaricando… \(Int(d.fractionCompleted * 100))%")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                } else if let d = download, d.state == .failed {
+                    Text(d.errorMessage ?? "Download non riuscito")
+                        .font(.caption).foregroundStyle(.orange)
+                } else if download?.state == .completed {
+                    Label("Disponibile offline", systemImage: "checkmark.circle.fill")
+                        .font(.caption).foregroundStyle(.green)
                 }
 
                 if app.resumePosition(resumeKey) > 5 {
@@ -162,9 +194,38 @@ struct MovieDetailView: View {
     }
 
     private func play() {
+        // Se è stato scaricato, riproduci il FILE LOCALE (niente rete).
+        if let local = downloads.localURL(for: resumeKey) { playURL = local; return }
         let ext = info?.containerExtension ?? movie.containerExtension
         guard let url = app.client?.movieURL(streamId: movie.streamId, ext: ext) else { return }
         playURL = url
+    }
+
+    // Pulsante Scarica/stato: cambia aspetto in base allo stato del download.
+    @ViewBuilder private var downloadButton: some View {
+        switch download?.state {
+        case .downloading:
+            Button { downloads.pause(id: resumeKey) } label: { Image(systemName: "pause.fill") }
+                .buttonStyle(.bordered)
+        case .paused, .failed:
+            Button { downloads.resume(id: resumeKey) } label: { Image(systemName: "arrow.clockwise") }
+                .buttonStyle(.bordered)
+        case .completed:
+            Button(role: .destructive) { downloads.remove(id: resumeKey) } label: {
+                Image(systemName: "trash")
+            }
+            .buttonStyle(.bordered)
+        default:   // nil / queued
+            Button { startDownload() } label: { Image(systemName: "arrow.down.circle") }
+                .buttonStyle(.bordered)
+        }
+    }
+
+    private func startDownload() {
+        let ext = info?.containerExtension ?? movie.containerExtension
+        guard let url = app.client?.movieURL(streamId: movie.streamId, ext: ext) else { return }
+        downloads.start(id: resumeKey, title: movie.name,
+                        poster: info?.cover ?? movie.icon, remoteURL: url, ext: ext)
     }
 
     private func loadInfo() async {

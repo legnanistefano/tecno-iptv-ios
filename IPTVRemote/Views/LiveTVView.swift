@@ -11,6 +11,7 @@ struct LiveTVView: View {
     @State private var onlyFav = false
     @State private var state: LoadState<Void> = .idle
     @State private var sheetChannel: XtreamLiveStream?
+    @State private var launch: LiveLaunch?
 
     private var filtered: [XtreamLiveStream] {
         items.filter { ch in
@@ -25,49 +26,92 @@ struct LiveTVView: View {
             Group {
                 switch state {
                 case .loading, .idle: StatusView(message: "Carico i canali…")
-                case .failed(let m): StatusView(message: m, isError: true) { Task { await load() } }
+                case .failed(let m): StatusView(message: m, isError: true) { Task { await load(force: true) } }
                 case .loaded:
                     VStack(spacing: 0) {
                         HStack {
                             CategoryChips(categories: cats, selected: $selectedCat)
                             FavFilterButton(on: $onlyFav)
                         }
+                        CatalogStatusLine(kind: .live, count: filtered.count, noun: "canali")
                         List(filtered) { ch in
-                            Button { sheetChannel = ch } label: { row(ch) }
-                                .contextMenu { favButton("live", ch.streamId, ch.name) }
+                            row(ch)
+                                .contentShape(Rectangle())
+                                .onTapGesture { play(ch) }      // tocco = parte subito
+                                .contextMenu {
+                                    Button { play(ch) } label: { Label("Guarda", systemImage: "play.fill") }
+                                    Button { sheetChannel = ch } label: {
+                                        Label(ch.tvArchive ? "Guida e catchup" : "Guida TV", systemImage: "list.bullet.rectangle")
+                                    }
+                                    favButton("live", ch.streamId, ch.name)
+                                }
                         }
                         .listStyle(.plain)
+                        .refreshable { await load(force: true) }
                     }
                 }
             }
             .navigationTitle("Live TV")
             .searchable(text: $search, prompt: "Cerca un canale")
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    RefreshButton(kind: .live) { await load(force: true) }
+                }
+            }
+            .settingsToolbar()
         }
         .task { if case .idle = state { await load() } }
         .sheet(item: $sheetChannel) { ch in ChannelSheet(channel: ch) }
+        .fullScreenCover(item: $launch) { l in
+            PlayerView(url: l.url, title: l.channels[l.index].name, live: true,
+                       channels: l.channels, channelIndex: l.index)
+        }
     }
 
     private func row(_ ch: XtreamLiveStream) -> some View {
         HStack(spacing: 12) {
             Poster(url: ch.icon, contentMode: .fit)
             Text(ch.name).lineLimit(2)
-            Spacer()
+            Spacer(minLength: 4)
             if app.isFavorite("live", ch.streamId) {
                 Image(systemName: "star.fill").foregroundStyle(.yellow).font(.caption)
             }
             if ch.tvArchive {
-                Image(systemName: "clock.arrow.circlepath").foregroundStyle(.secondary)
+                Image(systemName: "clock.arrow.circlepath").foregroundStyle(.secondary).font(.caption)
             }
+            // ⓘ = guida TV e catchup (il tocco sulla riga avvia la diretta).
+            Button { sheetChannel = ch } label: {
+                Image(systemName: "info.circle")
+                    .font(.title3)
+                    .foregroundStyle(Color.accentColor)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel("Guida TV di \(ch.name)")
         }
     }
 
-    private func load() async {
-        state = .loading
+    private func play(_ ch: XtreamLiveStream) {
+        let list = filtered
+        guard let i = list.firstIndex(where: { $0.id == ch.id }),
+              let url = app.client?.playbackURL(live: ch) else { return }
+        launch = LiveLaunch(url: url, channels: list, index: i)
+    }
+
+    /// Prima la copia salvata (subito), poi, se è vecchia, l'aggiornamento dal server.
+    private func load(force: Bool = false) async {
+        if items.isEmpty { state = .loading }
         do {
-            let r = try await app.live()
+            let r = try await app.live(force: force)
             cats = r.cats; items = r.items
             state = .loaded(())
-        } catch { state = .failed(errorText(error)) }
+            if !force && app.isStale(.live), let n = try? await app.live(force: true) {
+                cats = n.cats; items = n.items
+            }
+        } catch {
+            if items.isEmpty { state = .failed(errorText(error)) }
+        }
     }
 }
 
@@ -118,6 +162,7 @@ struct ChannelSheet: View {
     @State private var loading = true
     @State private var playURL: URL?
     @State private var playTitle = ""
+    @State private var playingCatchup = false
 
     private var now: Date { Date() }
     private var current: [XtreamEPGEntry] { epg.filter { $0.start <= now && $0.stop > now } }
@@ -177,7 +222,7 @@ struct ChannelSheet: View {
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Chiudi") { dismiss() } } }
             .task { await loadEPG() }
             .fullScreenCover(item: $playURL) { url in
-                PlayerView(url: url, title: playTitle, live: true)
+                PlayerView(url: url, title: playTitle, live: !playingCatchup)
             }
         }
     }
@@ -194,6 +239,7 @@ struct ChannelSheet: View {
 
     private func playLive() {
         guard let url = app.client?.playbackURL(live: channel) else { return }
+        playingCatchup = false
         playTitle = channel.name; playURL = url
     }
 
@@ -202,7 +248,7 @@ struct ChannelSheet: View {
         let mins = max(1, Int(p.stop.timeIntervalSince(p.start) / 60))
         Task { @MainActor in
             let url = await c.catchupURL(streamId: channel.streamId, start: p.start, durationMinutes: mins)
-            if let url { playTitle = p.title; playURL = url }
+            if let url { playingCatchup = true; playTitle = p.title; playURL = url }
         }
     }
 

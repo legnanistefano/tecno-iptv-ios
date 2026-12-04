@@ -3,6 +3,9 @@ import XtreamKit
 
 struct SettingsView: View {
     @EnvironmentObject var app: AppState
+    @Environment(\.dismiss) private var dismiss
+    /// true quando è aperta come foglio dall'ingranaggio (mostra "Fine").
+    var showsClose = false
     @State private var info: XtreamUserInfo?
     @State private var loading = false
     @State private var confirmLogout = false
@@ -34,6 +37,43 @@ struct SettingsView: View {
                     Text("Il lettore VLC integrato riproduce sia HLS che MPEG-TS. Cambia formato solo se un canale non parte: alcuni server offrono la diretta in uno solo dei due.")
                 }
 
+                Section {
+                    TimelineView(.periodic(from: .now, by: 30)) { ctx in
+                        VStack(spacing: 10) {
+                            ForEach(CatalogKind.allCases) { k in
+                                HStack {
+                                    Text(k.title)
+                                    Spacer()
+                                    if app.refreshing.contains(k) {
+                                        ProgressView().controlSize(.small)
+                                    } else if let d = app.catalogUpdated[k] {
+                                        Text(Fmt.ago(d, now: ctx.date)).foregroundStyle(.secondary)
+                                    } else {
+                                        Text("mai").foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Picker("Aggiornamento automatico", selection: $app.autoRefreshHours) {
+                        Text("A ogni avvio").tag(0)
+                        Text("Ogni 6 ore").tag(6)
+                        Text("Ogni 12 ore").tag(12)
+                        Text("Una volta al giorno").tag(24)
+                        Text("Solo a mano").tag(-1)
+                    }
+                    Button {
+                        Task { await app.refreshAll() }
+                    } label: {
+                        Label("Aggiorna adesso", systemImage: "arrow.clockwise")
+                    }
+                    .disabled(!app.refreshing.isEmpty)
+                } header: {
+                    Text("Playlist")
+                } footer: {
+                    Text("Le liste restano salvate sul telefono: l'app si apre subito e poi le aggiorna da sola quando sono più vecchie del tempo scelto. Puoi aggiornarle a mano anche con ↻ in alto o trascinando la lista verso il basso.")
+                }
+
                 Section("Preferiti") {
                     row("Elementi salvati", "\(app.favorites.count)")
                 }
@@ -45,6 +85,11 @@ struct SettingsView: View {
                 }
             }
             .navigationTitle("Impostazioni")
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    if showsClose { Button("Fine") { dismiss() } }
+                }
+            }
             .task { await loadInfo() }
             .refreshable { await loadInfo() }
             .confirmationDialog("Vuoi uscire?", isPresented: $confirmLogout, titleVisibility: .visible) {

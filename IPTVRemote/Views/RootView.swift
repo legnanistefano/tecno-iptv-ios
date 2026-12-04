@@ -7,6 +7,14 @@ struct RootView: View {
         switch app.phase {
         case .loggedIn:
             MainTabView()
+                .alert("Accesso non riuscito", isPresented: Binding(
+                    get: { app.loginError != nil },
+                    set: { if !$0 { app.loginError = nil } }
+                )) {
+                    Button("OK", role: .cancel) {}
+                } message: {
+                    Text((app.loginError ?? "") + "\nResti collegato all'account di prima.")
+                }
         case .loggingIn where app.account != nil:
             VStack(spacing: 16) {
                 ProgressView()

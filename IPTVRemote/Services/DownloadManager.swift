@@ -204,7 +204,8 @@ final class DownloadManager: NSObject, ObservableObject {
     func remove(id: String) {
         guard let it = item(id: id) else { return }
         let name = it.fileName
-        cancelRequested.insert(name)
+        // Solo un task attivo manda la conferma di annullamento che consuma questa voce.
+        if it.state == .downloading { cancelRequested.insert(name) }
         session.getTasksWithCompletionHandler { _, _, downloads in
             downloads.first(where: { $0.taskDescription == name })?.cancel()
         }

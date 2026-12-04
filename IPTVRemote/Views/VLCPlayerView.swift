@@ -59,6 +59,7 @@ final class VLCController: NSObject, ObservableObject {
     private let maxRetries = 6
     private var lastSeconds: Double = 0
     private var retryWork: DispatchWorkItem?
+    private var retryScheduled = false    // un tentativo è già in coda: Error+Stopped contano una volta sola
     private weak var videoView: UIView?
 
     override init() {
@@ -81,6 +82,7 @@ final class VLCController: NSObject, ObservableObject {
         didResume = false
         userStopped = false
         retryCount = 0
+        retryScheduled = false
         failed = false
         reconnecting = false
         buffering = true
@@ -137,6 +139,7 @@ final class VLCController: NSObject, ObservableObject {
     func stop() {
         userStopped = true
         retryWork?.cancel(); retryWork = nil
+        retryScheduled = false
         reconnecting = false
         player.stop()
     }
@@ -158,7 +161,7 @@ final class VLCController: NSObject, ObservableObject {
     // MARK: - riconnessione automatica (backoff 1,2,4,8,15,15 s)
 
     private func handlePossibleDrop() {
-        guard !userStopped, let url = sourceURL else { return }
+        guard !userStopped, !retryScheduled, let url = sourceURL else { return }
         guard retryCount < maxRetries else {
             reconnecting = false
             buffering = false
@@ -171,8 +174,11 @@ final class VLCController: NSObject, ObservableObject {
         failed = false
         let delay = min(pow(2.0, Double(retryCount - 1)), 15.0)
         let resumeMs = isLive ? Int32(0) : Int32(max(0, lastSeconds) * 1000)
+        retryScheduled = true
         let work = DispatchWorkItem { [weak self] in
-            guard let self, !self.userStopped else { return }
+            guard let self else { return }
+            self.retryScheduled = false
+            guard !self.userStopped else { return }
             self.isRestarting = true
             self.player.stop()
             self.startMs = resumeMs
@@ -245,10 +251,13 @@ final class VLCController: NSObject, ObservableObject {
 
 extension VLCController: VLCMediaPlayerDelegate {
     func mediaPlayerStateChanged(_ aNotification: Notification!) {
+        // Lo stato va letto ADESSO: VLC manda gli eventi a raffica (Playing+Buffering,
+        // Error+Stopped) e nel blocco differito si vedrebbe solo l'ultimo.
+        let state = player.state
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.playing = self.player.isPlaying
-            switch self.player.state {
+            switch state {
             case .opening, .buffering:
                 self.isRestarting = false
                 if !self.player.isPlaying { self.buffering = true }
@@ -258,8 +267,11 @@ extension VLCController: VLCMediaPlayerDelegate {
             case .stopped, .ended:
                 if self.isRestarting { self.isRestarting = false; break }
                 if self.userStopped { break }
-                // Diretta caduta -> riaggancia. VOD .ended = fine vera del film.
-                if self.isLive { self.handlePossibleDrop() }
+                // Diretta caduta -> riaggancia. VOD: è la fine vera solo se siamo
+                // negli ultimi 30 s; prima è una connessione interrotta -> riprende da lì.
+                let dur = self.durationSeconds
+                let vodCut = !self.isLive && (self.reconnecting || (dur > 0 && self.lastSeconds < dur - 30))
+                if self.isLive || vodCut { self.handlePossibleDrop() }
             case .playing:
                 self.buffering = false
                 self.failed = false

@@ -84,7 +84,13 @@ struct PlayerView: View {
                 if let a = airPlay {
                     AirPlayPlayerView(url: a.url, title: currentTitle, startSeconds: a.start) { secs in
                         airPlay = nil
-                        vlc.retryNow(at: live ? nil : secs)     // torna al lettore VLC sull'iPhone
+                        // Torna al lettore VLC sull'iPhone: in diretta sul canale mostrato,
+                        // nei film dal punto raggiunto (o da prima, se AirPlay non è partito).
+                        if live, index < channels.count, let u = app.client?.playbackURL(live: channels[index]) {
+                            vlc.switchTo(url: u, live: true)
+                        } else {
+                            vlc.retryNow(at: live ? nil : (secs > 5 ? secs : a.start))
+                        }
                     }
                     .transition(.opacity)
                     .zIndex(10)
@@ -463,6 +469,7 @@ struct PlayerView: View {
             return
         }
         let pos = live ? 0 : vlc.currentSeconds
+        zapTask?.cancel(); zapTask = nil      // uno zapping in sospeso riaprirebbe VLC dietro AirPlay
         vlc.stop()
         showControls = false
         airPlay = AirPlayLaunch(url: u, start: pos)

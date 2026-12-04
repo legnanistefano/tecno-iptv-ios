@@ -126,6 +126,8 @@ final class AppState: ObservableObject {
                                 username: username.trimmingCharacters(in: .whitespacesAndNewlines),
                                 password: password)
         let c = XtreamClient(account: acc, liveFormat: preferredFormat)
+        // Cambio/aggiunta account da dentro l'app: se fallisce si resta su quello di prima.
+        let wasLoggedIn = (phase == .loggedIn && account != nil)
         phase = .loggingIn; loginError = nil
         do {
             let resp = try await c.login()
@@ -138,7 +140,7 @@ final class AppState: ObservableObject {
             phase = .loggedIn
         } catch {
             loginError = errorText(error)
-            phase = .loggedOut
+            phase = wasLoggedIn ? .loggedIn : .loggedOut
         }
     }
 
@@ -303,6 +305,7 @@ final class AppState: ObservableObject {
 
     private func diskLoad<C: Decodable & Sendable, I: Decodable & Sendable>(_ kind: CatalogKind) async -> (cats: [C], items: [I])? {
         guard let dir = catalogDir else { return nil }
+        let acc = account
         let r = await Task.detached(priority: .userInitiated) { () -> (cats: [C], items: [I])? in
             guard let cd = try? Data(contentsOf: dir.appendingPathComponent("\(kind.rawValue)_cats.json")),
                   let id = try? Data(contentsOf: dir.appendingPathComponent("\(kind.rawValue)_items.json")),
@@ -312,6 +315,7 @@ final class AppState: ObservableObject {
             else { return nil }
             return (cats, items)
         }.value
+        guard account == acc else { return nil }   // account cambiato durante la lettura: scarta
         if r != nil, catalogUpdated[kind] == nil { catalogUpdated[kind] = fileDate(kind) }
         return r
     }

@@ -71,7 +71,7 @@ struct AirPlayPlayerView: View {
             model.play(url, startSeconds: startSeconds)
         }
         .onDisappear {
-            UIApplication.shared.isIdleTimerDisabled = false
+            // Il blocco schermo lo gestisce PlayerView (teardown): qui VLC sta già ripartendo.
             model.stop()
         }
     }

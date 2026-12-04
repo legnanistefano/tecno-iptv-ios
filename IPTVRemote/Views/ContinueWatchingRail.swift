@@ -13,8 +13,10 @@ struct ContinueWatchingRail: View {
     private var entries: [(key: String, meta: ResumeMeta)] { app.continueWatching(kind: kind) }
 
     var body: some View {
-        if !entries.isEmpty {
-            VStack(alignment: .leading, spacing: 8) {
+        // Il player è agganciato a un contenitore che esiste SEMPRE: se la fila si
+        // svuota durante la visione (titoli di coda, download in corso) il player resta aperto.
+        VStack(alignment: .leading, spacing: 8) {
+            if !entries.isEmpty {
                 Text("Continua a guardare")
                     .font(.headline)
                     .padding(.horizontal)
@@ -33,10 +35,10 @@ struct ContinueWatchingRail: View {
                     .padding(.horizontal)
                 }
             }
-            .padding(.vertical, 6)
-            .fullScreenCover(item: $playing) { p in
-                PlayerView(url: p.url, title: p.title, live: false, resumeKey: p.key)
-            }
+        }
+        .padding(.vertical, entries.isEmpty ? 0 : 6)
+        .fullScreenCover(item: $playing) { p in
+            PlayerView(url: p.url, title: p.title, live: false, resumeKey: p.key)
         }
     }
 

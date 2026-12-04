@@ -189,14 +189,22 @@ struct SortMenu: View {
 }
 
 /// Ordinamenti comuni (i numeri crescono con l'aggiunta al catalogo: id alto = recente).
+/// La chiave di ordinamento si calcola UNA volta per elemento (non a ogni confronto):
+/// con decine di migliaia di film l'ordinamento resta istantaneo.
 enum CatalogSort {
     static func byName<T>(_ items: [T], _ name: (T) -> String) -> [T] {
-        items.sorted { name($0).localizedCaseInsensitiveCompare(name($1)) == .orderedAscending }
+        items.map { (key: name($0).folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil), item: $0) }
+            .sorted { $0.key < $1.key }
+            .map { $0.item }
     }
     static func byRecent<T>(_ items: [T], _ id: (T) -> String) -> [T] {
-        items.sorted { (Int(id($0)) ?? 0) > (Int(id($1)) ?? 0) }
+        items.map { (key: Int(id($0)) ?? 0, item: $0) }
+            .sorted { $0.key > $1.key }
+            .map { $0.item }
     }
     static func byRating<T>(_ items: [T], _ rating: (T) -> String?) -> [T] {
-        items.sorted { (Double(rating($0) ?? "") ?? 0) > (Double(rating($1) ?? "") ?? 0) }
+        items.map { (key: Double(rating($0) ?? "") ?? 0, item: $0) }
+            .sorted { $0.key > $1.key }
+            .map { $0.item }
     }
 }

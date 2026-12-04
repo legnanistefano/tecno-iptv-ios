@@ -129,7 +129,8 @@ struct PosterCard: View {
     }
 }
 
-// Dettaglio film: trama, metadati, Play con ripresa visione.
+// Dettaglio film: testata con sfondo, metadati, Play con ripresa visione,
+// trailer, trama espandibile, regia e cast.
 struct MovieDetailView: View {
     @EnvironmentObject var app: AppState
     @EnvironmentObject var downloads: DownloadManager
@@ -142,75 +143,78 @@ struct MovieDetailView: View {
     private var resumeKey: String { "movie:\(movie.streamId)" }
     private var download: DownloadItem? { downloads.item(id: resumeKey) }
 
+    /// "2023 · 1 h 52 min · Azione, Thriller · ★ 7.4" (voto della lista se la scheda non c'è).
+    private var metaText: String {
+        let d = info?.details
+        return DetailFormat.meta(year: d?.year, durationSecs: d?.durationSecs, genre: d?.genre,
+                                 rating: d?.rating ?? DetailFormat.rating(movie.rating))
+    }
+
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                HStack(alignment: .top, spacing: 14) {
-                    Poster(url: info?.cover ?? movie.icon, width: 120, height: 180, corner: 12)
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(movie.name).font(.title3).bold()
-                        if let g = info?.genre, !g.isEmpty { metaLine("Genere", g) }
-                        if let r = info?.releaseDate, !r.isEmpty { metaLine("Uscita", r) }
-                        if let r = info?.rating, !r.isEmpty { metaLine("Voto", r) }
-                        if let d = info?.director, !d.isEmpty { metaLine("Regia", d) }
+            VStack(alignment: .leading, spacing: 0) {
+                DetailHero(title: movie.name,
+                           backdrop: info?.backdrops.first,
+                           poster: info?.cover ?? movie.icon,
+                           meta: metaText)
+
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack {
+                        Button { play() } label: {
+                            Label(app.resumePosition(resumeKey) > 5 ? "Riprendi" : "Guarda",
+                                  systemImage: "play.fill")
+                                .lineLimit(1)
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+
+                        if let t = info?.details?.trailerURL { TrailerButton(url: t) }
+
+                        downloadButton
+
+                        Button { app.toggleFavorite("movie", movie.streamId) } label: {
+                            Image(systemName: app.isFavorite("movie", movie.streamId) ? "star.fill" : "star")
+                        }
+                        .buttonStyle(.bordered)
                     }
-                    Spacer()
-                }
+                    .controlSize(.large)
 
-                HStack {
-                    Button { play() } label: {
-                        Label(app.resumePosition(resumeKey) > 5 ? "Riprendi" : "Guarda",
-                              systemImage: "play.fill")
-                            .frame(maxWidth: .infinity)
+                    if let d = download, d.state == .downloading || d.state == .paused {
+                        ProgressView(value: max(0, min(d.fractionCompleted, 1))) {
+                            Text(d.state == .paused ? "Download in pausa · \(Int(d.fractionCompleted * 100))%"
+                                                    : "Scaricando… \(Int(d.fractionCompleted * 100))%")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    } else if let d = download, d.state == .failed {
+                        Text(d.errorMessage ?? "Download non riuscito")
+                            .font(.caption).foregroundStyle(.orange)
+                    } else if download?.state == .completed {
+                        Label("Disponibile offline", systemImage: "checkmark.circle.fill")
+                            .font(.caption).foregroundStyle(.green)
                     }
-                    .buttonStyle(.borderedProminent)
 
-                    downloadButton
-
-                    Button { app.toggleFavorite("movie", movie.streamId) } label: {
-                        Image(systemName: app.isFavorite("movie", movie.streamId) ? "star.fill" : "star")
-                    }
-                    .buttonStyle(.bordered)
-                }
-
-                if let d = download, d.state == .downloading || d.state == .paused {
-                    ProgressView(value: max(0, min(d.fractionCompleted, 1))) {
-                        Text(d.state == .paused ? "Download in pausa · \(Int(d.fractionCompleted * 100))%"
-                                                : "Scaricando… \(Int(d.fractionCompleted * 100))%")
+                    if app.resumePosition(resumeKey) > 5 {
+                        Text("Ripresa da \(timeLabel(app.resumePosition(resumeKey)))")
                             .font(.caption).foregroundStyle(.secondary)
                     }
-                } else if let d = download, d.state == .failed {
-                    Text(d.errorMessage ?? "Download non riuscito")
-                        .font(.caption).foregroundStyle(.orange)
-                } else if download?.state == .completed {
-                    Label("Disponibile offline", systemImage: "checkmark.circle.fill")
-                        .font(.caption).foregroundStyle(.green)
-                }
 
-                if app.resumePosition(resumeKey) > 5 {
-                    Text("Ripresa da \(timeLabel(app.resumePosition(resumeKey)))")
-                        .font(.caption).foregroundStyle(.secondary)
+                    DetailInfoBlock(plot: info?.plot,
+                                    director: info?.director,
+                                    cast: info?.cast,
+                                    country: info?.details?.country,
+                                    loading: loading)
                 }
-
-                if let plot = info?.cast, !plot.isEmpty { metaLine("Cast", plot) }
-                if let plot = info?.plot, !plot.isEmpty {
-                    Text(plot).font(.subheadline).foregroundStyle(.secondary)
-                } else if loading {
-                    ProgressView()
-                }
+                .padding(.horizontal)
+                .padding(.top, 16)
+                .padding(.bottom, 24)
             }
-            .padding()
         }
         .navigationTitle(movie.name)
         .navigationBarTitleDisplayMode(.inline)
-        .task { await loadInfo() }
+        .task { if info == nil { await loadInfo() } }
         .fullScreenCover(item: $playURL) { url in
             PlayerView(url: url, title: movie.name, live: false, resumeKey: resumeKey)
         }
-    }
-
-    private func metaLine(_ k: String, _ v: String) -> some View {
-        (Text(k + ": ").foregroundColor(.secondary) + Text(v)).font(.caption)
     }
 
     private func timeLabel(_ s: Double) -> String {

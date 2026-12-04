@@ -106,6 +106,8 @@ struct SeriesDetailView: View {
     @EnvironmentObject var app: AppState
     @EnvironmentObject var downloads: DownloadManager
     let series: XtreamSeries
+    /// Scheda della serie (trama, cast, sfondi, trailer) da get_series_info.
+    @State private var details: XtreamMediaDetails?
 
     @State private var episodes: [XtreamEpisode] = []
     @State private var state: LoadState<Void> = .idle
@@ -127,6 +129,9 @@ struct SeriesDetailView: View {
             case .failed(let m): StatusView(message: m, isError: true) { Task { await load() } }
             case .loaded:
                 List {
+                    seriesHeader
+                        .listRowInsets(EdgeInsets())
+                        .listRowSeparator(.hidden)
                     ForEach(bySeason, id: \.season) { group in
                         Section("Stagione \(group.season)") {
                             ForEach(group.items) { ep in
@@ -217,7 +222,42 @@ struct SeriesDetailView: View {
             guard let c = app.client else { throw XtreamError.notAuthenticated }
             let info = try await c.seriesInfo(seriesId: series.seriesId)
             episodes = info.allEpisodes
+            details = info.details
             state = .loaded(())
         } catch { state = .failed(errorText(error)) }
+    }
+}
+
+// MARK: - Testata della scheda serie
+
+extension SeriesDetailView {
+    /// "2019 · 3 stagioni · 45 min/ep · Dramma · ★ 8.1" (voto della lista se manca la scheda).
+    private var metaText: String {
+        let n = bySeason.count
+        let seasons: [String] = n == 0 ? [] : [n == 1 ? "1 stagione" : "\(n) stagioni"]
+        return DetailFormat.meta(year: details?.year, extra: seasons,
+                                 durationSecs: details?.durationSecs, perEpisode: true,
+                                 genre: details?.genre,
+                                 rating: details?.rating ?? DetailFormat.rating(series.rating))
+    }
+
+    // Testata della serie: sfondo, locandina, metadati, trailer, trama, regia e cast.
+    private var seriesHeader: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            DetailHero(title: series.name,
+                       backdrop: details?.backdrops.first,
+                       poster: details?.cover ?? series.cover,
+                       meta: metaText)
+            VStack(alignment: .leading, spacing: 14) {
+                if let t = details?.trailerURL { TrailerButton(url: t) }
+                DetailInfoBlock(plot: details?.plot ?? series.plot,
+                                director: details?.director,
+                                cast: details?.cast,
+                                country: details?.country,
+                                loading: false)
+            }
+            .padding(.horizontal)
+        }
+        .padding(.bottom, 8)
     }
 }

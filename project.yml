@@ -20,6 +20,26 @@ targets:
       - IPTVRemote
     info:
       path: IPTVRemote/Info.plist
+      properties:
+        CFBundleDisplayName: Tecno
+        CFBundleName: Tecno
+        LSRequiresIPhoneOS: true
+        UILaunchScreen: {}
+        # I server IPTV sono spesso in HTTP: senza questo gli stream non partono.
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
+        # Audio in riproduzione anche a schermo bloccato.
+        UIBackgroundModes:
+          - audio
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: it.iptvremote.app

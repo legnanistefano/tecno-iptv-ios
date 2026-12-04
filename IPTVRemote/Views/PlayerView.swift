@@ -737,9 +737,9 @@ struct PlayerView: View {
             currentEnded = true
         }
         if hasNextEpisode {
-            // Schermo bloccato / background: niente conto alla rovescia (l'app verrebbe sospesa
+            // Solo in background (schermo bloccato): niente conto alla rovescia (l'app verrebbe sospesa
             // appena l'audio si ferma), si passa subito all'episodio successivo.
-            if UIApplication.shared.applicationState == .active { startNextCountdown() }
+            if UIApplication.shared.applicationState != .background { startNextCountdown() }
             else { playNextEpisode() }
         }
     }

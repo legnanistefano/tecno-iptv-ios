@@ -8,6 +8,9 @@ struct IPTVRemoteApp: App {
     @StateObject private var downloads = DownloadManager.shared
     // Aggancia l'AppDelegate: riceve il completion handler dei download in background.
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    // Controllo VPN (stato rilevato + impostazioni). Condiviso: lo usano anche player e barra in alto.
+    @StateObject private var vpn = VPNMonitor.shared
+    @Environment(\.scenePhase) private var scenePhase
 
     init() {
         XtreamPlayer.activateAudioSession()
@@ -20,7 +23,14 @@ struct IPTVRemoteApp: App {
             RootView()
                 .environmentObject(app)
                 .environmentObject(downloads)
+                .environmentObject(vpn)
                 .preferredColorScheme(.dark)
+                // tecno://vpn: ritorno dal Comando Rapido "Attiva VPN" → ricontrolla la VPN.
+                .onOpenURL { url in _ = vpn.handleOpenURL(url) }
+        }
+        // Tornando nell'app (es. da OpenVPN Connect) ricontrolla se la VPN è attiva.
+        .onChange(of: scenePhase) { phase in
+            if phase == .active { vpn.refreshSoon() }
         }
     }
 }

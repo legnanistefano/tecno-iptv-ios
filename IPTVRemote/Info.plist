@@ -32,5 +32,28 @@
     <array>
         <string>audio</string>
     </array>
+    <!-- tecno://vpn: il Comando Rapido "Attiva VPN" riporta qui dopo aver acceso la VPN. -->
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key>
+            <string>it.iptvremote.app</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>tecno</string>
+            </array>
+        </dict>
+    </array>
+    <!-- App da aprire/verificare: Comandi Rapidi e OpenVPN Connect. -->
+    <key>LSApplicationQueriesSchemes</key>
+    <array>
+        <string>shortcuts</string>
+        <string>openvpn</string>
+    </array>
+    <!-- Registrazioni e download visibili nell'app File. -->
+    <key>UIFileSharingEnabled</key>
+    <true/>
+    <key>LSSupportsOpeningDocumentsInPlace</key>
+    <true/>
 </dict>
 </plist>

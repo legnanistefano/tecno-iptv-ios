@@ -145,18 +145,30 @@ struct RefreshButton: View {
 }
 
 /// Ingranaggio in alto a sinistra che apre le Impostazioni (le schede in basso
-/// sono 5: Live, Film, Serie, Cerca, Download).
+/// sono 5: Live, Film, Serie, Cerca, Download). Accanto, se il controllo VPN è
+/// acceso, uno scudo verde (VPN attiva) o rosso (spenta: toccalo per attivarla).
 struct SettingsToolbar: ViewModifier {
     @EnvironmentObject var app: AppState
     @EnvironmentObject var downloads: DownloadManager
+    @ObservedObject private var vpn = VPNMonitor.shared
     @State private var show = false
 
     func body(content: Content) -> some View {
         content
             .toolbar {
-                ToolbarItem(placement: .navigationBarLeading) {
+                ToolbarItemGroup(placement: .navigationBarLeading) {
                     Button { show = true } label: { Image(systemName: "gearshape") }
                         .accessibilityLabel("Impostazioni")
+                    if vpn.mode != .off {
+                        Button {
+                            if vpn.isActive { vpn.refresh() } else { vpn.activate() }
+                        } label: {
+                            Image(systemName: vpn.isActive ? "checkmark.shield.fill" : "xmark.shield.fill")
+                                .foregroundStyle(vpn.isActive ? Color.green : Color.red)
+                        }
+                        .tint(vpn.isActive ? Color.green : Color.red)
+                        .accessibilityLabel(vpn.isActive ? "VPN attiva" : "VPN non attiva, tocca per attivarla")
+                    }
                 }
             }
             .sheet(isPresented: $show) {

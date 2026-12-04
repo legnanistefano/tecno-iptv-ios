@@ -31,6 +31,8 @@ struct SettingsView: View {
 
                 ParentalSettingsSection()
 
+                VPNSettingsSection()
+
                 Section {
                     Picker("Formato canali live", selection: Binding(
                         get: { app.preferredFormat },
@@ -116,5 +118,80 @@ struct SettingsView: View {
         loading = true
         defer { loading = false }
         info = (try? await c.accountInfo())?.userInfo
+    }
+}
+
+/// Sezione "VPN": stato, controllo prima di guardare e come attivarla.
+struct VPNSettingsSection: View {
+    @ObservedObject private var vpn = VPNMonitor.shared
+
+    var body: some View {
+        Section {
+            HStack {
+                if vpn.isActive {
+                    Label("VPN attiva", systemImage: "checkmark.shield.fill")
+                        .foregroundStyle(.green)
+                } else {
+                    Label("VPN non attiva", systemImage: "xmark.shield.fill")
+                        .foregroundStyle(.red)
+                }
+                Spacer()
+                Button { vpn.refresh() } label: { Image(systemName: "arrow.clockwise") }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("Ricontrolla la VPN")
+            }
+
+            Picker("Controllo prima di guardare", selection: $vpn.mode) {
+                ForEach(VPNCheckMode.allCases) { m in Text(m.label).tag(m) }
+            }
+
+            Picker("Come attivarla", selection: $vpn.activationMethod) {
+                ForEach(VPNActivationMethod.allCases) { m in Text(m.label).tag(m) }
+            }
+
+            if vpn.activationMethod == .shortcut {
+                HStack {
+                    Text("Nome comando")
+                    TextField(VPNMonitor.defaultShortcutName, text: $vpn.shortcutName)
+                        .multilineTextAlignment(.trailing)
+                        .autocorrectionDisabled()
+                        .submitLabel(.done)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Button {
+                vpn.activate()
+            } label: {
+                Label("Attiva VPN ora", systemImage: "lock.shield")
+            }
+
+            if let err = vpn.activationError {
+                Text(err).font(.footnote).foregroundStyle(.orange)
+            }
+        } header: {
+            Text("VPN")
+        } footer: {
+            Text(footer)
+        }
+    }
+
+    private var footer: String {
+        let check: String
+        switch vpn.mode {
+        case .off:   check = "Nessun controllo prima di guardare."
+        case .warn:  check = "Se la VPN è spenta, prima di un canale o di un film compare un avviso: puoi attivarla o guardare lo stesso."
+        case .block: check = "Se la VPN è spenta, canali e film non partono finché non la attivi."
+        }
+        let how: String
+        switch vpn.activationMethod {
+        case .shortcut:
+            let typed = vpn.shortcutName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let name = typed.isEmpty ? VPNMonitor.defaultShortcutName : typed
+            how = "Crea il comando una volta sola: Comandi Rapidi → + → azione «Imposta VPN» → scegli la VPN di OpenVPN → «Connetti» → chiamalo «\(name)»."
+        case .openVPNApp:
+            how = "Si apre OpenVPN Connect: tocca l'interruttore per collegarti e torna qui."
+        }
+        return check + " I file scaricati si guardano sempre. " + how
     }
 }

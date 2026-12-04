@@ -31,6 +31,18 @@ targets:
         # Audio in riproduzione anche a schermo bloccato.
         UIBackgroundModes:
           - audio
+        # tecno://vpn: il Comando Rapido "Attiva VPN" riporta qui dopo aver acceso la VPN.
+        CFBundleURLTypes:
+          - CFBundleURLName: it.iptvremote.app
+            CFBundleURLSchemes:
+              - tecno
+        # App da aprire/verificare: Comandi Rapidi e OpenVPN Connect.
+        LSApplicationQueriesSchemes:
+          - shortcuts
+          - openvpn
+        # Registrazioni e download visibili nell'app File.
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
           - UIInterfaceOrientationLandscapeLeft

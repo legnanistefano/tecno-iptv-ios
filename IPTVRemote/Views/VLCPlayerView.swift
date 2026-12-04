@@ -409,7 +409,10 @@ final class VLCController: NSObject, ObservableObject {
     // MARK: - background (schermo bloccato)
 
     /// Con lo schermo bloccato serve solo l'audio: spegne la decodifica video
-    /// (come fa VLC per iOS), la riaccende al ritorno.
+    /// (come fa VLC per iOS), la riaccende al ritorno. Solo durante la riproduzione,
+    /// come VLC per iOS: in pausa il fotogramma resta quando si torna nell'app.
+    /// Durante una registrazione la traccia video resta attiva, altrimenti il file
+    /// perderebbe il video.
     func enterBackground() {
         inBackground = true
         disableVideoForBackground()
@@ -424,7 +427,7 @@ final class VLCController: NSObject, ObservableObject {
     }
 
     private func disableVideoForBackground() {
-        guard inBackground, !userStopped, savedVideoTrack == nil, player.media != nil else { return }
+        guard inBackground, !userStopped, !recording, player.isPlaying, savedVideoTrack == nil, player.media != nil else { return }
         let t = player.currentVideoTrackIndex
         guard t >= 0 else { return }
         savedVideoTrack = t

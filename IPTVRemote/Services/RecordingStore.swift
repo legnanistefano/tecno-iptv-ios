@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 
 /// Una registrazione di una diretta salvata su disco (Documents/Recordings).
 struct Recording: Identifiable, Hashable {

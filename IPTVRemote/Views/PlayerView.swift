@@ -69,6 +69,8 @@ struct PlayerView: View {
     @State private var started = false
     @State private var didBegin = false            // riproduzione avviata (dopo l'eventuale controllo VPN)
     @State private var vpnGate = false
+    @State private var vpnGateNext = false         // il controllo VPN in corso riguarda l'episodio successivo
+    @State private var vpnWarned = false           // l'avviso VPN è già stato mostrato (modalità "Avvisa": non ripeterlo a ogni puntata)
     @State private var tickTask: Task<Void, Never>?
 
     // Episodi
@@ -149,8 +151,15 @@ struct PlayerView: View {
                 if vpnGate {
                     VPNGateView(
                         blocking: VPNMonitor.shared.mode == .block,
-                        onContinue: { beginPlayback() },
-                        onCancel: { vpnGate = false; dismiss() }
+                        onContinue: {
+                            if vpnGateNext { vpnGateNext = false; vpnGate = false; playNextEpisode(skipVPN: true) }
+                            else { beginPlayback() }
+                        },
+                        onCancel: {
+                            vpnGate = false
+                            // Sull'episodio successivo "Annulla" chiude solo l'avviso, non il player.
+                            if vpnGateNext { vpnGateNext = false } else { dismiss() }
+                        }
                     )
                     .transition(.opacity)
                     .zIndex(20)
@@ -746,9 +755,22 @@ struct PlayerView: View {
     }
 
     /// Passa all'episodio successivo della coda (fine puntata, "Guarda ora" o pulsante).
-    private func playNextEpisode() {
+    private func playNextEpisode(skipVPN: Bool = false) {
         guard hasNextEpisode else { return }
         cancelNextEpisode()
+        // Controllo VPN anche qui: l'episodio successivo può essere in streaming
+        // anche se quello attuale era un file scaricato (o la VPN si è spenta nel frattempo).
+        if !skipVPN {
+            let vpn = VPNMonitor.shared
+            if vpn.needsGate(for: episodes[epIndex + 1].url) && (vpn.mode == .block || !vpnWarned) {
+                vpnWarned = true
+                vlc.pause()
+                showControls = false
+                vpnGateNext = true
+                vpnGate = true
+                return
+            }
+        }
         // Salva la posizione di quello attuale (se non è già arrivato in fondo).
         if let k = currentResumeKey, !currentEnded {
             let s = vlc.currentSeconds
@@ -777,6 +799,12 @@ struct PlayerView: View {
 
     private func toggleRecording() {
         if vlc.recording { finishRecording(); return }
+        // La registrazione precedente si sta ancora chiudendo (flusso caduto/riaperto):
+        // la sua chiusura userebbe i dati di quella nuova.
+        guard recSession == nil else {
+            showToast("Salvataggio della registrazione precedente…")
+            return
+        }
         guard live, didBegin, !vlc.failed, !vlc.buffering else {
             showToast("Attendi che il canale sia partito")
             return
@@ -815,7 +843,7 @@ struct PlayerView: View {
 
     /// VLC ha chiuso la registrazione da solo (flusso caduto o riaperto).
     private func recordingInterrupted(_ path: String?) {
-        guard let start = recStart, let session = recSession else { return }
+        guard !vlc.recording, let start = recStart, let session = recSession else { return }
         let channel = recChannel
         recStart = nil
         recSession = nil
@@ -928,6 +956,7 @@ struct PlayerView: View {
         vpn.refresh()
         if vpn.needsGate(for: url) {
             showControls = false
+            vpnWarned = true
             vpnGate = true
             return
         }

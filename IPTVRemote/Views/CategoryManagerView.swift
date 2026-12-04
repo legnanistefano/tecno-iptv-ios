@@ -92,6 +92,8 @@ struct CategoryManagerView: View {
             .onChange(of: search) { q in
                 if !q.isEmpty && editMode.isEditing { editMode = .inactive }
             }
+            // Tocco su un promemoria: chiudi, Live TV deve poter aprire il player.
+            .onReceive(app.$pendingLiveStreamID) { id in if id != nil { dismiss() } }
         }
     }
 

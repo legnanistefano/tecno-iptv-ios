@@ -176,6 +176,8 @@ struct SettingsToolbar: ViewModifier {
                     .environmentObject(app)
                     .environmentObject(downloads)
             }
+            // Tocco su un promemoria: chiudi le Impostazioni, Live TV deve poter aprire il player.
+            .onReceive(app.$pendingLiveStreamID) { id in if id != nil { show = false } }
     }
 }
 

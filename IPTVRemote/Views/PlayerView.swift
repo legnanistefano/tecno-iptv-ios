@@ -181,6 +181,9 @@ struct PlayerView: View {
         .sheet(isPresented: $showTuning) { PlaybackTuningSheet(vlc: vlc, live: live) }
         .onAppear { startPlayback() }
         .onDisappear { teardown() }
+        // Tocco su un promemoria: chiudi questo player (aperto da qualunque scheda),
+        // Live TV deve poter presentare il canale richiesto.
+        .onReceive(app.$pendingLiveStreamID) { id in if id != nil { dismiss() } }
         .onChange(of: vlc.playing) { _ in updateNowPlaying() }
         .onChange(of: scenePhase) { phase in
             // Schermo bloccato / app in background: l'audio continua (sessione .playback),

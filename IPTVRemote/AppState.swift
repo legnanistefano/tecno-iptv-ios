@@ -333,10 +333,16 @@ final class AppState: ObservableObject {
                 return (cats, items)
             }.value
             guard account == acc else { throw CancellationError() }
+            // Liste M3U: la lista "gemella" si salva PRIMA di annunciare l'aggiornamento.
+            // Tra la data pubblicata, `return r` e la cache aggiornata in refresh() non deve
+            // esserci nessuna attesa, altrimenti le viste ricaricano la cache vecchia.
+            if cl.isM3U, kind != .series {
+                await storeM3USibling(of: kind, client: cl, account: acc, dir: dir)
+                guard account == acc else { throw CancellationError() }
+            }
             catalogUpdated[kind] = Date()
             refreshedThisLaunch.insert(kind)
             refreshFailed.remove(kind)
-            if cl.isM3U, kind != .series { await storeM3USibling(of: kind, client: cl, account: acc, dir: dir) }
             return r
         } catch is CancellationError {
             throw CancellationError()
@@ -650,6 +656,17 @@ final class AppState: ObservableObject {
         let key = SHA256.hash(data: raw).map { String(format: "%02x", $0) }.joined().prefix(16)
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
         try? FileManager.default.removeItem(at: caches.appendingPathComponent("Catalog/\(key)", isDirectory: true))
+        // Tutto il resto salvato per lo stesso account: promemoria, canali recenti, categorie.
+        let scope = String(key)
+        let rm = ReminderManager.shared
+        for r in Array(rm.reminders.values) where r.scope == scope {
+            rm.cancel(scope: r.scope, streamId: r.streamId, start: r.start)
+        }
+        defaults.removeObject(forKey: "recentChannels.\(scope)")
+        for k in CatalogKind.allCases {
+            defaults.removeObject(forKey: "hiddenCats.\(scope).\(k.rawValue)")
+            defaults.removeObject(forKey: "catOrder.\(scope).\(k.rawValue)")
+        }
     }
 
     private func rememberAccount(_ acc: XtreamAccount) {

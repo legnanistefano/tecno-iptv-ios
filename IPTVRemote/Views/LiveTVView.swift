@@ -248,15 +248,15 @@ struct LiveTVView: View {
         }
         guard let id = app.pendingLiveStreamID else { return }
         app.pendingLiveStreamID = nil
-        // Qualcosa già aperto da questa scheda (player, scheda canale con il suo player,
-        // gestione categorie): chiudi tutto prima, un'altra presentazione non potrebbe comparire.
-        // Con la Guida TV aperta si aspetta comunque: la sua scheda canale si sta chiudendo.
-        if launch != nil || sheetChannel != nil || showCategoryManager || guideOpen {
-            launch = nil
-            sheetChannel = nil
-            showCategoryManager = false
-            try? await Task.sleep(nanoseconds: 700_000_000)
-        }
+        // Chiudi tutto prima: un'altra presentazione non potrebbe comparire. Qui si chiude
+        // ciò che apre questa scheda (player, scheda canale, gestione categorie); player,
+        // schede canale, gestione categorie e Impostazioni aperti altrove (anche da altre
+        // schede) si chiudono da soli appena cambia `pendingLiveStreamID`. Si aspetta sempre
+        // che le chiusure finiscano prima di aprire il player.
+        launch = nil
+        sheetChannel = nil
+        showCategoryManager = false
+        try? await Task.sleep(nanoseconds: 700_000_000)
         let all = allVisible
         if let ch = all.first(where: { $0.streamId == id }) {
             play(ch, in: all)
@@ -411,6 +411,8 @@ struct ChannelSheet: View {
                 if app.isM3U { epg = m3uEntries() }
             }
             .onAppear { reminders.pruneExpired() }
+            // Tocco su un promemoria: chiudi la scheda (anche se aperta da Cerca o dalla Guida TV).
+            .onReceive(app.$pendingLiveStreamID) { id in if id != nil { dismiss() } }
             .reminderDeniedAlert($reminderDenied)
             .fullScreenCover(item: $playURL) { url in
                 PlayerView(url: url, title: playTitle, live: !playingCatchup)

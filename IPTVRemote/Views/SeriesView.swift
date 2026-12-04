@@ -10,13 +10,18 @@ struct SeriesView: View {
     @State private var search = ""
     @State private var onlyFav = false
     @State private var state: LoadState<Void> = .idle
+    @State private var showCategoryManager = false
 
     private let colsGrid = [GridItem(.adaptive(minimum: 110), spacing: 12)]
 
     @AppStorage("sortSeries") private var sort = 0
 
-    private var hidden: Set<String> { app.hiddenCategoryIDs(cats) }
-    private var visibleCats: [XtreamCategory] { cats.filter { !hidden.contains($0.id) } }
+    /// Categorie escluse: controllo genitori + nascoste a mano.
+    private var hidden: Set<String> { app.excludedCategoryIDs(cats, kind: .series) }
+    private var visibleCats: [XtreamCategory] {
+        let h = hidden
+        return app.orderedCategories(cats, kind: .series).filter { !h.contains($0.id) }
+    }
 
     private var filtered: [XtreamSeries] {
         let h = hidden
@@ -79,6 +84,10 @@ struct SeriesView: View {
             .searchable(text: $search, prompt: "Cerca una serie")
             .toolbar {
                 ToolbarItemGroup(placement: .navigationBarTrailing) {
+                    Button { showCategoryManager = true } label: {
+                        Image(systemName: "slider.horizontal.3")
+                    }
+                    .accessibilityLabel("Gestisci categorie")
                     SortMenu(selection: $sort, options: ["Predefinito", "Nome (A-Z)", "Aggiunti di recente", "Voto"])
                     RefreshButton(kind: .series) { await load(force: true) }
                 }
@@ -91,6 +100,10 @@ struct SeriesView: View {
             if case .loaded = state { Task { await load() } }
         }
         .onChange(of: hidden) { h in if let c = selectedCat, h.contains(c) { selectedCat = nil } }
+        .sheet(isPresented: $showCategoryManager) {
+            CategoryManagerView(kind: .series, categories: cats)
+                .environmentObject(app)
+        }
     }
 
     /// Prima la copia salvata (subito), poi, se è vecchia, l'aggiornamento dal server.
@@ -118,9 +131,7 @@ struct SeriesDetailView: View {
 
     @State private var episodes: [XtreamEpisode] = []
     @State private var state: LoadState<Void> = .idle
-    @State private var playURL: URL?
-    @State private var playTitle = ""
-    @State private var playKey: String?
+    @State private var episodeLaunch: SeriesEpisodeLaunch?
 
     private var bySeason: [(season: Int, items: [XtreamEpisode])] {
         let groups = Dictionary(grouping: episodes) { $0.season ?? 0 }
@@ -175,20 +186,45 @@ struct SeriesDetailView: View {
             }
         }
         .task { if case .idle = state { await load() } }
-        .fullScreenCover(item: $playURL) { url in
-            PlayerView(url: url, title: playTitle, live: false, resumeKey: playKey)
+        .fullScreenCover(item: $episodeLaunch) { l in
+            PlayerView(url: l.queue[l.index].url, title: l.queue[l.index].title, live: false,
+                       resumeKey: l.queue[l.index].resumeKey,
+                       episodes: l.queue, episodeIndex: l.index)
         }
     }
 
+    /// Avvia l'episodio con in coda TUTTI gli episodi della serie (stagione e numero
+    /// crescenti): il player passa da solo al successivo.
     private func play(_ ep: XtreamEpisode) {
-        playTitle = ep.title ?? series.name
-        playKey = "ep:\(ep.id)"
-        app.noteWatching("ep:\(ep.id)", title: "\(series.name) · \(playTitle)", poster: series.cover,
-                         kind: "ep", ext: ep.containerExtension)
-        // Se l'episodio è stato scaricato, riproduci il FILE LOCALE.
-        if let local = downloads.localURL(for: "ep:\(ep.id)") { playURL = local; return }
-        guard let url = app.client?.playbackURL(episode: ep) else { return }
-        playURL = url
+        let queue = episodeQueue()
+        guard let i = queue.firstIndex(where: { $0.id == ep.id }) else { return }
+        queue[i].onStart()
+        episodeLaunch = SeriesEpisodeLaunch(queue: queue, index: i)
+    }
+
+    private func episodeQueue() -> [EpisodeQueueItem] {
+        let app = self.app
+        let seriesName = series.name
+        let poster = series.cover
+        return bySeason.flatMap { group -> [EpisodeQueueItem] in
+            group.items.compactMap { ep -> EpisodeQueueItem? in
+                let key = "ep:\(ep.id)"
+                // Se l'episodio è stato scaricato, riproduci il FILE LOCALE.
+                guard let url = downloads.localURL(for: key) ?? app.client?.playbackURL(episode: ep) else { return nil }
+                let name = ep.title ?? seriesName
+                let ext = ep.containerExtension
+                return EpisodeQueueItem(
+                    id: ep.id,
+                    title: "S\(group.season) E\(ep.episodeNum ?? 0) · \(name)",
+                    url: url,
+                    resumeKey: key,
+                    onStart: {
+                        app.noteWatching(key, title: "\(seriesName) · \(name)", poster: poster,
+                                         kind: "ep", ext: ext)
+                    }
+                )
+            }
+        }
     }
 
     private func startDownload(_ ep: XtreamEpisode) {
@@ -267,4 +303,11 @@ extension SeriesDetailView {
         }
         .padding(.bottom, 8)
     }
+}
+
+/// Apertura del player su un episodio, con la coda degli episodi della serie.
+private struct SeriesEpisodeLaunch: Identifiable {
+    let id = UUID()
+    let queue: [EpisodeQueueItem]
+    let index: Int
 }

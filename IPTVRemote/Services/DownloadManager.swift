@@ -1,6 +1,7 @@
 import Foundation
 import Combine
 import UIKit
+import UserNotifications
 
 // MARK: - Stato persistito di un download
 
@@ -470,8 +471,42 @@ extension DownloadManager: URLSessionDownloadDelegate {
 
 /// SwiftUI non ha un AppDelegate di serie: lo si aggancia con
 /// `@UIApplicationDelegateAdaptor`. Serve a ricevere il completion handler quando
-/// iOS rilancia l'app perché un download in background è terminato.
-final class AppDelegate: NSObject, UIApplicationDelegate {
+/// iOS rilancia l'app perché un download in background è terminato, e a gestire
+/// le notifiche dei promemoria (banner ad app aperta, tocco = apri il canale).
+final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
+    func application(_ application: UIApplication,
+                     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        // Va impostato prima della fine dell'avvio, per ricevere anche il tocco
+        // che ha lanciato l'app da chiusa.
+        UNUserNotificationCenter.current().delegate = self
+        return true
+    }
+
+    /// Promemoria arrivato con l'app in primo piano: mostralo comunque come banner.
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
+                                            willPresent notification: UNNotification,
+                                            withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+        completionHandler([.banner, .list, .sound])
+    }
+
+    /// Tocco sul promemoria: apri il canale nella scheda Live TV.
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
+                                            didReceive response: UNNotificationResponse,
+                                            withCompletionHandler completionHandler: @escaping () -> Void) {
+        let streamId = response.notification.request.content.userInfo["streamId"] as? String
+        let scope = response.notification.request.content.userInfo["scope"] as? String
+        if let streamId, !streamId.isEmpty,
+           response.actionIdentifier == UNNotificationDefaultActionIdentifier {
+            Task { @MainActor in
+                // Prima l'account: deve essere pronto quando RootView riceve il canale.
+                ReminderManager.shared.tappedScope = scope
+                ReminderManager.shared.tappedStreamID = streamId
+                ReminderManager.shared.pruneExpired()
+            }
+        }
+        completionHandler()
+    }
+
     func application(_ application: UIApplication,
                      handleEventsForBackgroundURLSession identifier: String,
                      completionHandler: @escaping () -> Void) {

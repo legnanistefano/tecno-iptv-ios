@@ -70,6 +70,8 @@ final class AppState: ObservableObject {
     @Published private(set) var epgLoading = false
     private var epgTask: Task<Void, Never>?
     private var epgToken = UUID()
+    /// Liste M3U: guida XMLTV indicata nella playlist (salvata nella cartella dell'account).
+    private var m3uEPGURL: URL?
 
     // Controllo genitori.
     @Published private(set) var parentalEnabled = false
@@ -105,6 +107,9 @@ final class AppState: ObservableObject {
 
     private let defaults = UserDefaults.standard
 
+    /// Vero se l'account attivo è una lista M3U (niente serie, scadenza, catchup).
+    var isM3U: Bool { account?.isM3U == true }
+
     init() {
         loadPersisted()
         if let data = Keychain.load(),
@@ -125,6 +130,23 @@ final class AppState: ObservableObject {
         let acc = XtreamAccount(server: server.trimmingCharacters(in: .whitespacesAndNewlines),
                                 username: username.trimmingCharacters(in: .whitespacesAndNewlines),
                                 password: password)
+        await login(account: acc)
+    }
+
+    /// Accesso con una lista M3U: `url` è il link della playlist, `name` (facoltativo)
+    /// il nome dell'account; se vuoto si usa il nome del server.
+    func loginM3U(url: String, name: String) async {
+        guard let u = M3UParser.normalizedURL(url) else {
+            loginError = "Indirizzo della lista non valido: deve cominciare con http:// o https://"
+            return
+        }
+        let n = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let acc = XtreamAccount(playlistURL: u.absoluteString, name: n.isEmpty ? (u.host ?? "Lista M3U") : n)
+        await login(account: acc)
+    }
+
+    /// Accesso (Xtream o M3U). Per le liste M3U il "login" scarica e legge la playlist.
+    private func login(account acc: XtreamAccount) async {
         let c = XtreamClient(account: acc, liveFormat: preferredFormat)
         // Cambio/aggiunta account da dentro l'app: se fallisce si resta su quello di prima.
         let wasLoggedIn = (phase == .loggedIn && account != nil)
@@ -138,6 +160,11 @@ final class AppState: ObservableObject {
             resetCaches()
             loadCatalogDates()
             phase = .loggedIn
+            if acc.isM3U {
+                // La playlist appena scaricata va subito su disco (Canali + Film),
+                // senza un secondo download: il client la tiene per qualche minuto.
+                Task { [weak self] in _ = try? await self?.live(force: true) }
+            }
         } catch {
             loginError = errorText(error)
             phase = wasLoggedIn ? .loggedIn : .loggedOut
@@ -146,6 +173,12 @@ final class AppState: ObservableObject {
 
     private func resumeLogin() async {
         guard let c = client else { return }
+        if c.isM3U {
+            // Nessun abbonamento da verificare: si entra subito con le liste salvate;
+            // l'aggiornamento automatico riscarica la playlist quando serve.
+            phase = .loggedIn
+            return
+        }
         phase = .loggingIn
         do {
             userInfo = try await c.login().userInfo
@@ -168,6 +201,7 @@ final class AppState: ObservableObject {
         Keychain.delete()
         epg = EPGIndex(); epgTask?.cancel(); epgTask = nil; epgLoading = false; epgToken = UUID()
         account = nil; client = nil; userInfo = nil; loginError = nil
+        m3uEPGURL = nil
         resetCaches()
         phase = .loggedOut
     }
@@ -207,6 +241,8 @@ final class AppState: ObservableObject {
     }
 
     func seriesCatalog(force: Bool = false) async throws -> (cats: [XtreamCategory], items: [XtreamSeries]) {
+        // Le liste M3U non hanno la struttura a stagioni: le serie stanno fra i Film.
+        if isM3U { return ([], []) }
         if !force {
             if let c = seriesCache { return c }
             if let d: (cats: [XtreamCategory], items: [XtreamSeries]) = await diskLoad(.series) {
@@ -220,6 +256,11 @@ final class AppState: ObservableObject {
 
     /// Aggiorna tutte e tre le liste (Impostazioni → "Aggiorna adesso").
     func refreshAll() async {
+        if isM3U {
+            // Una sola playlist per Canali e Film: aggiornarne una salva anche l'altra.
+            _ = try? await live(force: true)
+            return
+        }
         _ = try? await live(force: true)
         _ = try? await vod(force: true)
         _ = try? await seriesCatalog(force: true)
@@ -282,6 +323,7 @@ final class AppState: ObservableObject {
                     cats = try JSONDecoder().decode([C].self, from: catsData)
                     items = try JSONDecoder().decode([I].self, from: itemsData)
                 } catch { throw XtreamError.decoding(error) }
+                M3ULinkStore.shared.register(items)   // liste M3U: link per id
                 if let dir {
                     let fm = FileManager.default
                     try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -294,6 +336,7 @@ final class AppState: ObservableObject {
             catalogUpdated[kind] = Date()
             refreshedThisLaunch.insert(kind)
             refreshFailed.remove(kind)
+            if cl.isM3U, kind != .series { await storeM3USibling(of: kind, client: cl, account: acc, dir: dir) }
             return r
         } catch is CancellationError {
             throw CancellationError()
@@ -303,16 +346,58 @@ final class AppState: ObservableObject {
         }
     }
 
+    /// Liste M3U: Canali e Film vengono dalla STESSA playlist. Scaricata una lista,
+    /// salva anche l'altra (stessi dati, nessun nuovo download) e la guida indicata
+    /// nell'intestazione, così un giro di aggiornamento scarica la playlist una volta sola.
+    private func storeM3USibling(of kind: CatalogKind, client cl: XtreamClient, account acc: XtreamAccount?, dir: URL?) async {
+        let other: CatalogKind = kind == .live ? .vod : .live
+        let epgSource = await cl.playlistEPGURL
+        guard account == acc, let dir else { return }
+        let catsData = try? await cl.rawData(action: other.catsAction)
+        let itemsData = try? await cl.rawData(action: other.itemsAction)
+        guard account == acc else { return }
+        await Task.detached(priority: .utility) {
+            let fm = FileManager.default
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            let epgFile = dir.appendingPathComponent("m3u_epg.txt")
+            if let epgSource {
+                try? Data(epgSource.absoluteString.utf8).write(to: epgFile, options: .atomic)
+            } else {
+                try? fm.removeItem(at: epgFile)
+            }
+            if let catsData, let itemsData {
+                try? catsData.write(to: dir.appendingPathComponent("\(other.rawValue)_cats.json"), options: .atomic)
+                try? itemsData.write(to: dir.appendingPathComponent("\(other.rawValue)_items.json"), options: .atomic)
+            }
+        }.value
+        guard account == acc else { return }
+        if m3uEPGURL != epgSource {
+            // La playlist indica un'altra guida: quella salvata non vale più.
+            m3uEPGURL = epgSource
+            epg = EPGIndex(); epgTask?.cancel(); epgTask = nil; epgLoading = false; epgToken = UUID()
+            try? FileManager.default.removeItem(at: dir.appendingPathComponent("epg.json"))
+        }
+        guard catsData != nil, itemsData != nil, inflight[other] == nil else { return }
+        // L'altra lista è cambiata su disco: la scheda la rilegge (onChange della data).
+        if other == .live { liveCache = nil } else { vodCache = nil }
+        catalogUpdated[other] = Date()
+        refreshedThisLaunch.insert(other)
+        refreshFailed.remove(other)
+    }
+
     private func diskLoad<C: Decodable & Sendable, I: Decodable & Sendable>(_ kind: CatalogKind) async -> (cats: [C], items: [I])? {
         guard let dir = catalogDir else { return nil }
         let acc = account
+        // Liste M3U: una lista vuota su disco (playlist con soli canali o soli film) è valida.
+        let allowEmpty = isM3U
         let r = await Task.detached(priority: .userInitiated) { () -> (cats: [C], items: [I])? in
             guard let cd = try? Data(contentsOf: dir.appendingPathComponent("\(kind.rawValue)_cats.json")),
                   let id = try? Data(contentsOf: dir.appendingPathComponent("\(kind.rawValue)_items.json")),
                   let cats = try? JSONDecoder().decode([C].self, from: cd),
                   let items = try? JSONDecoder().decode([I].self, from: id),
-                  !items.isEmpty
+                  allowEmpty || !items.isEmpty
             else { return nil }
+            M3ULinkStore.shared.register(items)   // liste M3U: link per id
             return (cats, items)
         }.value
         guard account == acc else { return nil }   // account cambiato durante la lettura: scarta
@@ -338,6 +423,16 @@ final class AppState: ObservableObject {
     private func loadCatalogDates() {
         catalogUpdated = [:]
         for k in CatalogKind.allCases { if let d = fileDate(k) { catalogUpdated[k] = d } }
+        loadM3UEPGSource()
+    }
+
+    /// Liste M3U: la guida indicata dalla playlist (salvata all'ultimo aggiornamento).
+    private func loadM3UEPGSource() {
+        m3uEPGURL = nil
+        guard isM3U, let dir = catalogDir,
+              let d = try? Data(contentsOf: dir.appendingPathComponent("m3u_epg.txt")),
+              let s = String(data: d, encoding: .utf8) else { return }
+        m3uEPGURL = URL(string: s.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
     private func resetCaches() {
@@ -437,7 +532,9 @@ final class AppState: ObservableObject {
 
     /// Scarica e indicizza la guida (una volta ogni 6 ore; prima prova la copia salvata).
     func ensureEPG(force: Bool = false) {
-        guard epgTask == nil, let cl = client, let xml = cl.xmltvURL, let dir = catalogDir else { return }
+        // Xtream: xmltv.php del server. Liste M3U: url-tvg della playlist (se manca, niente guida).
+        guard epgTask == nil, let cl = client, let dir = catalogDir,
+              let xml = cl.isM3U ? m3uEPGURL : cl.xmltvURL else { return }
         if !force, !epg.isEmpty, Date().timeIntervalSince(epg.builtAt) < 6 * 3600 { return }
         let ids = Set((liveCache?.items ?? []).compactMap { $0.epgChannelId?.lowercased() }.filter { !$0.isEmpty })
         guard !ids.isEmpty else { return }
@@ -474,11 +571,16 @@ final class AppState: ObservableObject {
                 try fm.moveItem(at: tmp, to: raw)
                 let now = Date()
                 let idx = await Task.detached(priority: .utility) { () -> EPGIndex in
-                    let i = XMLTVParser.parse(fileURL: raw, channelIds: ids,
+                    // Le guide delle liste M3U sono spesso .xml.gz: prima si decomprimono.
+                    var source = raw
+                    let plain = dir.appendingPathComponent("epg_raw_plain.xml")
+                    if GzipFile.isGzip(raw), GzipFile.decompress(raw, to: plain) { source = plain }
+                    let i = XMLTVParser.parse(fileURL: source, channelIds: ids,
                                               from: now.addingTimeInterval(-6 * 3600),
                                               to: now.addingTimeInterval(48 * 3600),
                                               serverTimeZone: tz)
                     try? FileManager.default.removeItem(at: raw)
+                    try? FileManager.default.removeItem(at: plain)
                     if !i.isEmpty, let d = try? JSONEncoder().encode(i) {
                         try? d.write(to: file, options: .atomic)
                     }
@@ -537,7 +639,7 @@ final class AppState: ObservableObject {
     // MARK: - più account
 
     func switchAccount(_ acc: XtreamAccount) async {
-        await login(server: acc.server, username: acc.username, password: acc.password)
+        await login(account: acc)   // Xtream o lista M3U, com'era stato salvato
     }
 
     func removeAccount(_ acc: XtreamAccount) {

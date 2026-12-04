@@ -3,13 +3,49 @@ import Foundation
 import FoundationNetworking
 #endif
 
-/// Account Xtream Codes (quello dato dal fornitore IPTV).
+/// Account IPTV: Xtream Codes (server + utente + password) oppure lista M3U.
+///
+/// Per una lista M3U `playlistURL` contiene il link della playlist; `server` e
+/// `username` restano valorizzati (link della lista e nome scelto) perché sono
+/// l'identità stabile dell'account: cartella della cache, account salvati, cambio rapido.
 public struct XtreamAccount: Codable, Hashable, Sendable {
     public var server: String   // es. "http://host:8080" (anche senza http:// o con /player_api.php)
     public var username: String
     public var password: String
+    /// Link della lista M3U (nil per gli account Xtream Codes).
+    public var playlistURL: String?
+
     public init(server: String, username: String, password: String) {
         self.server = server; self.username = username; self.password = password
+        self.playlistURL = nil
+    }
+
+    /// Account "Lista M3U": `name` è il nome mostrato (e parte dell'identità).
+    public init(playlistURL: String, name: String) {
+        self.server = playlistURL; self.username = name; self.password = ""
+        self.playlistURL = playlistURL
+    }
+
+    /// Vero per gli account creati da una lista M3U.
+    public var isM3U: Bool { !(playlistURL ?? "").isEmpty }
+
+    private enum CodingKeys: String, CodingKey { case server, username, password, playlistURL }
+
+    // Decodifica esplicita: gli account già salvati nel Portachiavi non hanno `playlistURL`.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        server = try c.decode(String.self, forKey: .server)
+        username = try c.decode(String.self, forKey: .username)
+        password = (try c.decodeIfPresent(String.self, forKey: .password)) ?? ""
+        playlistURL = try c.decodeIfPresent(String.self, forKey: .playlistURL)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(server, forKey: .server)
+        try c.encode(username, forKey: .username)
+        try c.encode(password, forKey: .password)
+        try c.encodeIfPresent(playlistURL, forKey: .playlistURL)
     }
 }
 
@@ -22,6 +58,8 @@ public enum XtreamError: Error, LocalizedError {
     case subscription(String)
     case decoding(Error)
     case transport(Error)
+    /// Problema con la lista M3U (vuota, non valida, funzione non disponibile).
+    case playlist(String)
 
     public var errorDescription: String? {
         switch self {
@@ -31,6 +69,7 @@ public enum XtreamError: Error, LocalizedError {
         case .subscription(let s): return "Abbonamento \(s)"
         case .decoding: return "Risposta non valida dal server"
         case .transport(let e): return e.localizedDescription
+        case .playlist(let s): return s
         }
     }
 }
@@ -47,6 +86,17 @@ public actor XtreamClient {
     private let session: URLSession
     /// Fuso del server (per il catchup). Impostato automaticamente dal login.
     public private(set) var serverTimeZone: TimeZone?
+
+    // Liste M3U: la playlist scaricata e già convertita nel JSON di player_api.php,
+    // riusata per un paio di minuti (un solo download per Canali + Film).
+    private var playlistCache: (date: Date, catalog: M3UCatalog)?
+    private var playlistTask: Task<M3UCatalog, Error>?
+    private var playlistReleaseTask: Task<Void, Never>?
+    /// Guida XMLTV indicata nell'intestazione della playlist (url-tvg / x-tvg-url).
+    public private(set) var playlistEPGURL: URL?
+
+    /// Vero se l'account è una lista M3U (niente player_api.php).
+    public nonisolated var isM3U: Bool { account.isM3U }
 
     public init(account: XtreamAccount,
                 liveFormat: XtreamStreamFormat = .m3u8,
@@ -83,6 +133,7 @@ public actor XtreamClient {
     /// Risposta grezza (JSON) di player_api.php: l'app la salva su disco così le
     /// liste si aprono subito al riavvio, e la decodifica con gli stessi modelli.
     public func rawData(action: String, params: [String: String] = [:]) async throws -> Data {
+        if isM3U { return try await m3uRawData(action: action) }
         guard let url = apiURL(action, params) else { throw XtreamError.badURL }
         let data: Data, response: URLResponse
         do { (data, response) = try await session.data(from: url) }
@@ -103,6 +154,11 @@ public actor XtreamClient {
 
     @discardableResult
     public func login() async throws -> XtreamLoginResponse {
+        if isM3U {
+            // Lista M3U: "accedere" = scaricare e leggere la playlist (errore chiaro se vuota).
+            _ = try await m3uCatalog(maxAge: 0)
+            return Self.emptyLoginResponse()
+        }
         let resp = try await get(XtreamLoginResponse.self, action: "")
         guard let ui = resp.userInfo, ui.auth != 0 else { throw XtreamError.notAuthenticated }
         if let st = ui.status, st != "Active" {
@@ -116,7 +172,14 @@ public actor XtreamClient {
     }
 
     public func accountInfo() async throws -> XtreamLoginResponse {
-        try await get(XtreamLoginResponse.self, action: "")
+        // Le liste M3U non hanno stato/scadenza dell'abbonamento.
+        if isM3U { return Self.emptyLoginResponse() }
+        return try await get(XtreamLoginResponse.self, action: "")
+    }
+
+    /// Risposta senza user_info/server_info (liste M3U).
+    private static func emptyLoginResponse() -> XtreamLoginResponse {
+        try! JSONDecoder().decode(XtreamLoginResponse.self, from: Data("{}".utf8))
     }
 
     // MARK: - 2. categorie
@@ -162,24 +225,41 @@ public actor XtreamClient {
         return "\(baseURL)/\(kind)/\(u)/\(p)/"
     }
 
+    // Per le liste M3U le URL non si costruiscono: si cercano per id fra i link
+    // della playlist (registrati quando le liste vengono lette, da rete o da disco).
+
     public nonisolated func liveURL(streamId: String, format: XtreamStreamFormat? = nil) -> URL? {
-        URL(string: streamBase("live") + streamId + "." + (format ?? liveFormat).rawValue)
+        if isM3U { return M3ULinkStore.shared.url(for: streamId) }
+        return URL(string: streamBase("live") + streamId + "." + (format ?? liveFormat).rawValue)
     }
     public nonisolated func movieURL(streamId: String, ext: String?) -> URL? {
-        URL(string: streamBase("movie") + streamId + "." + (ext ?? "mp4"))
+        if isM3U { return M3ULinkStore.shared.url(for: streamId) }
+        return URL(string: streamBase("movie") + streamId + "." + (ext ?? "mp4"))
     }
     public nonisolated func seriesURL(episodeId: String, ext: String?) -> URL? {
-        URL(string: streamBase("series") + episodeId + "." + (ext ?? "mp4"))
+        if isM3U { return M3ULinkStore.shared.url(for: episodeId) }
+        return URL(string: streamBase("series") + episodeId + "." + (ext ?? "mp4"))
     }
 
     /// Regola del TecnoApp: se `direct_source` è valorizzato, riproduci quello.
+    /// Le voci delle liste M3U hanno il loro link diretto (`m3uURL`).
     public nonisolated func playbackURL(live: XtreamLiveStream) -> URL? {
+        if let u = live.m3uURL, !u.isEmpty { return URL(string: u) }
         if let ds = live.directSource, !ds.isEmpty { return URL(string: ds) }
         return liveURL(streamId: live.streamId)
     }
     public nonisolated func playbackURL(movie: XtreamVODStream) -> URL? {
+        if let u = movie.m3uURL, !u.isEmpty { return URL(string: u) }
         if let ds = movie.directSource, !ds.isEmpty { return URL(string: ds) }
         return movieURL(streamId: movie.streamId, ext: movie.containerExtension)
+    }
+
+    /// URL da passare ad AirPlay per un canale: per Xtream la versione HLS (.m3u8),
+    /// per le liste M3U il link della playlist così com'è.
+    public nonisolated func castURL(live: XtreamLiveStream) -> URL? {
+        if let u = live.m3uURL, !u.isEmpty { return URL(string: u) }
+        if isM3U { return M3ULinkStore.shared.url(for: live.streamId) }
+        return liveURL(streamId: live.streamId, format: .m3u8)
     }
     public nonisolated func playbackURL(episode: XtreamEpisode) -> URL? {
         if let ds = episode.directSource, !ds.isEmpty { return URL(string: ds) }
@@ -192,6 +272,7 @@ public actor XtreamClient {
     /// `start` è l'inizio del programma; viene formattato nel fuso del server.
     /// Solo canali con `tvArchive == true`.
     public func catchupURL(streamId: String, start: Date, durationMinutes: Int) -> URL? {
+        if isM3U { return nil }   // le liste M3U non hanno il catchup Xtream
         let fmt = DateFormatter()
         fmt.locale = Locale(identifier: "en_US_POSIX")
         fmt.timeZone = serverTimeZone ?? .current
@@ -213,11 +294,105 @@ public actor XtreamClient {
     }
 
     /// URL dell'XMLTV completo (da scaricare una volta e indicizzare per epg_channel_id).
+    /// nil per le liste M3U: la loro guida è in `playlistEPGURL` (intestazione della playlist).
     public nonisolated var xmltvURL: URL? {
+        if isM3U { return nil }
         guard var comps = URLComponents(string: baseURL + "/xmltv.php") else { return nil }
         comps.queryItems = [URLQueryItem(name: "username", value: account.username),
                             URLQueryItem(name: "password", value: account.password)]
         return comps.url
+    }
+}
+
+// MARK: - Liste M3U
+
+extension XtreamClient {
+
+    /// Playlist scaricata e convertita. `maxAge`: secondi per cui una copia già
+    /// scaricata è ancora buona (0 = riscarica). Download concorrenti vengono uniti.
+    public func m3uCatalog(maxAge: TimeInterval = 120) async throws -> M3UCatalog {
+        if maxAge > 0, let c = playlistCache, Date().timeIntervalSince(c.date) <= maxAge {
+            return c.catalog
+        }
+        let t: Task<M3UCatalog, Error>
+        if let running = playlistTask {
+            t = running
+        } else {
+            guard let raw = account.playlistURL, let url = M3UParser.normalizedURL(raw) else {
+                throw XtreamError.playlist("Indirizzo della lista M3U non valido")
+            }
+            let s = session
+            t = Task.detached(priority: .userInitiated) {
+                try await XtreamClient.fetchPlaylist(url: url, session: s)
+            }
+            playlistTask = t
+        }
+        do {
+            let catalog = try await withTaskCancellationHandler {
+                try await t.value
+            } onCancel: {
+                t.cancel()
+            }
+            if playlistTask == t { playlistTask = nil }
+            playlistCache = (Date(), catalog)
+            playlistEPGURL = catalog.epgURL
+            scheduleRelease()
+            return catalog
+        } catch {
+            if playlistTask == t { playlistTask = nil }
+            throw error
+        }
+    }
+
+    /// Libera la memoria della playlist dopo qualche minuto (le liste sono già su disco).
+    private func scheduleRelease() {
+        playlistReleaseTask?.cancel()
+        playlistReleaseTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 300_000_000_000)
+            guard !Task.isCancelled else { return }
+            await self?.releasePlaylist()
+        }
+    }
+
+    private func releasePlaylist() { playlistCache = nil }
+
+    /// Stesse risposte di player_api.php, ricavate dalla playlist.
+    private func m3uRawData(action: String) async throws -> Data {
+        switch action {
+        case "get_series_categories", "get_series":
+            return Data("[]".utf8)   // le serie delle liste M3U stanno fra i Film
+        case "get_live_categories": return try await m3uCatalog().liveCategories
+        case "get_live_streams": return try await m3uCatalog().liveStreams
+        case "get_vod_categories": return try await m3uCatalog().vodCategories
+        case "get_vod_streams": return try await m3uCatalog().vodStreams
+        default:
+            throw XtreamError.playlist("Non disponibile con le liste M3U")
+        }
+    }
+
+    /// Scarica la playlist su file e la legge fuori dal main thread.
+    static func fetchPlaylist(url: URL, session: URLSession) async throws -> M3UCatalog {
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 90
+        let tmp: URL, response: URLResponse
+        do { (tmp, response) = try await session.download(for: req) }
+        catch is CancellationError { throw CancellationError() }
+        catch { throw XtreamError.transport(error) }
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            throw XtreamError.http(http.statusCode)
+        }
+        try Task.checkCancellation()
+        // Mappata in memoria: anche liste da decine di MB non pesano sulla RAM.
+        let data: Data
+        do { data = try Data(contentsOf: tmp, options: .alwaysMapped) }
+        catch { throw XtreamError.transport(error) }
+        let playlist = M3UParser.parse(data)
+        try Task.checkCancellation()
+        guard !playlist.entries.isEmpty else {
+            throw XtreamError.playlist("La lista M3U è vuota o non valida: controlla il link")
+        }
+        return try M3UParser.catalog(from: playlist)
     }
 }
 

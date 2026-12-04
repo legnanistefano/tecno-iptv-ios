@@ -68,6 +68,13 @@ struct SeriesView: View {
                     }
                 }
             }
+            .overlay {
+                // Le liste M3U non hanno stagioni ed episodi: le serie sono fra i Film.
+                if app.isM3U {
+                    StatusView(message: "Con le liste M3U le serie si trovano in Film")
+                        .background(Color(.systemBackground))
+                }
+            }
             .navigationTitle("Serie")
             .searchable(text: $search, prompt: "Cerca una serie")
             .toolbar {

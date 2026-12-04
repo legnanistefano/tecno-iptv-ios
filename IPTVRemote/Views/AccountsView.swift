@@ -15,10 +15,7 @@ struct AccountsView: View {
                         Task { await app.switchAccount(acc) }
                     } label: {
                         HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(acc.username).font(.body).foregroundStyle(.primary)
-                                Text(acc.server).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                            }
+                            AccountRowLabel(account: acc)
                             Spacer()
                             if isActive(acc) {
                                 Image(systemName: "checkmark.circle.fill").foregroundStyle(Color.accentColor)
@@ -49,25 +46,71 @@ struct AccountsView: View {
     }
 }
 
+extension XtreamAccount {
+    /// Server da mostrare: per le liste M3U solo "Lista M3U · host" (il link completo può contenere utente e password).
+    var serverLabel: String {
+        guard isM3U else { return server }
+        let host = URL(string: playlistURL ?? "")?.host
+        return host.map { "Lista M3U · \($0)" } ?? "Lista M3U"
+    }
+}
+
+/// Riga di un account salvato: nome e server (Xtream) oppure "Lista M3U · host".
+struct AccountRowLabel: View {
+    let account: XtreamAccount
+
+    private var subtitle: String { account.serverLabel }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: account.isM3U ? "list.bullet.rectangle" : "server.rack")
+                .foregroundStyle(.secondary)
+                .frame(width: 22)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(account.username).font(.body).foregroundStyle(.primary)
+                Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+        }
+    }
+}
+
 private struct AddAccountSheet: View {
     @EnvironmentObject var app: AppState
     @Environment(\.dismiss) private var dismiss
+    @State private var kind: AccountLoginKind = .xtream
     @State private var server = ""
     @State private var username = ""
     @State private var password = ""
+    @State private var playlist = ""
+    @State private var playlistName = ""
+
+    private var canSubmit: Bool {
+        switch kind {
+        case .xtream: return !server.isEmpty && !username.isEmpty && !password.isEmpty
+        case .m3u: return !playlist.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+    }
 
     var body: some View {
         NavigationStack {
             Form {
-                Section("Nuovo account Xtream Codes") {
-                    TextField("Server (es. http://host:8080)", text: $server)
-                        .keyboardType(.URL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    TextField("Nome utente", text: $username)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    SecureField("Password", text: $password)
+                Section {
+                    AccountKindPicker(kind: $kind)
+                }
+                switch kind {
+                case .xtream:
+                    Section("Nuovo account Xtream Codes") {
+                        TextField("Server (es. http://host:8080)", text: $server)
+                            .keyboardType(.URL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        TextField("Nome utente", text: $username)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        SecureField("Password", text: $password)
+                    }
+                case .m3u:
+                    M3UFieldsSection(url: $playlist, name: $playlistName)
                 }
             }
             .navigationTitle("Aggiungi account")
@@ -76,11 +119,18 @@ private struct AddAccountSheet: View {
                 ToolbarItem(placement: .cancellationAction) { Button("Annulla") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Accedi") {
+                        let k = kind
                         let s = server, u = username, p = password
+                        let l = playlist, n = playlistName
                         dismiss()
-                        Task { await app.login(server: s, username: u, password: p) }
+                        Task {
+                            switch k {
+                            case .xtream: await app.login(server: s, username: u, password: p)
+                            case .m3u: await app.loginM3U(url: l, name: n)
+                            }
+                        }
                     }
-                    .disabled(server.isEmpty || username.isEmpty || password.isEmpty)
+                    .disabled(!canSubmit)
                 }
             }
         }

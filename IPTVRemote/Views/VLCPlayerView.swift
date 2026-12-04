@@ -275,7 +275,10 @@ extension VLCController: VLCMediaPlayerDelegate {
             case .playing:
                 self.buffering = false
                 self.failed = false
-                self.retryCount = 0
+                // Diretta: ripartita = tutto ok. Film: azzera i tentativi solo quando
+                // riprende davvero ad avanzare (vedi mediaPlayerTimeChanged), altrimenti un
+                // file che finisce prima della durata dichiarata si riaprirebbe all'infinito.
+                if self.isLive { self.retryCount = 0 }
                 self.reconnecting = false
                 self.seekable = self.player.isSeekable
                 if !self.didResume, self.startMs > 3000 {
@@ -304,6 +307,9 @@ extension VLCController: VLCMediaPlayerDelegate {
             self.remaining = self.player.remainingTime?.stringValue ?? ""
             self.seekable = self.player.isSeekable
             self.lastSeconds = self.currentSeconds
+            if !self.isLive, self.retryCount > 0, self.currentSeconds > Double(self.startMs) / 1000 + 30 {
+                self.retryCount = 0
+            }
             self.onTick?(self.currentSeconds, self.durationSeconds)
         }
     }

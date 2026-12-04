@@ -48,6 +48,7 @@ struct SeriesView: View {
                         }
                         CatalogStatusLine(kind: .series, count: filtered.count, noun: "serie")
                         ScrollView {
+                          VStack(spacing: 0) {   // niente spazio extra quando la fila è vuota
                             if selectedCat == nil && search.isEmpty && !onlyFav {
                                 ContinueWatchingRail(kind: "ep")
                             }
@@ -61,6 +62,7 @@ struct SeriesView: View {
                                 }
                             }
                             .padding(.horizontal)
+                          }
                         }
                         .refreshable { await load(force: true) }
                     }

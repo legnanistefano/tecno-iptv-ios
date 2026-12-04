@@ -36,7 +36,8 @@ struct ContinueWatchingRail: View {
                 }
             }
         }
-        .padding(.vertical, entries.isEmpty ? 0 : 6)
+        .padding(.top, entries.isEmpty ? 0 : 6)
+        .padding(.bottom, entries.isEmpty ? 0 : 14)
         .fullScreenCover(item: $playing) { p in
             PlayerView(url: p.url, title: p.title, live: false, resumeKey: p.key)
         }

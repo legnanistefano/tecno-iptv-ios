@@ -48,6 +48,7 @@ struct MoviesView: View {
                         }
                         CatalogStatusLine(kind: .vod, count: filtered.count, noun: "film")
                         ScrollView {
+                          VStack(spacing: 0) {   // niente spazio extra quando la fila è vuota
                             if selectedCat == nil && search.isEmpty && !onlyFav {
                                 ContinueWatchingRail(kind: "movie")
                             }
@@ -61,6 +62,7 @@ struct MoviesView: View {
                                 }
                             }
                             .padding(.horizontal)
+                          }
                         }
                         .refreshable { await load(force: true) }
                     }

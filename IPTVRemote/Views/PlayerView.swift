@@ -14,6 +14,8 @@ struct PlayerView: View {
     @StateObject private var vlc = VLCController()
     @State private var showControls = true
     @State private var hideTask: Task<Void, Never>?
+    @State private var isScrubbing = false
+    @State private var scrubValue: Double = 0
 
     var body: some View {
         ZStack {
@@ -66,6 +68,7 @@ struct PlayerView: View {
                     .foregroundStyle(.white)
                     .padding(.horizontal, 12).padding(.vertical, 7)
                     .background(.ultraThinMaterial, in: Capsule())
+                    .allowsHitTesting(false)
                 Spacer(minLength: 8)
                 Color.clear.frame(width: 44, height: 44)
             }
@@ -73,35 +76,46 @@ struct PlayerView: View {
 
             Spacer()
 
-            HStack(spacing: 40) {
-                if !live {
-                    Button { vlc.skip(-10) } label: { Image(systemName: "gobackward.10") }
+            if !vlc.buffering && !vlc.failed {
+                HStack(spacing: 40) {
+                    if !live {
+                        Button { vlc.skip(-10); scheduleHide() } label: { Image(systemName: "gobackward.10") }
+                    }
+                    Button { vlc.toggle(); scheduleHide() } label: {
+                        Image(systemName: vlc.playing ? "pause.fill" : "play.fill")
+                            .font(.system(size: 44))
+                    }
+                    if !live {
+                        Button { vlc.skip(30); scheduleHide() } label: { Image(systemName: "goforward.30") }
+                    }
                 }
-                Button { vlc.toggle() } label: {
-                    Image(systemName: vlc.playing ? "pause.fill" : "play.fill")
-                        .font(.system(size: 44))
-                }
-                if !live {
-                    Button { vlc.skip(30) } label: { Image(systemName: "goforward.30") }
-                }
+                .font(.title)
+                .foregroundStyle(.white)
             }
-            .font(.title)
-            .foregroundStyle(.white)
 
             Spacer()
 
             if !live {
                 HStack(spacing: 10) {
-                    Text(vlc.elapsed).font(.caption).monospacedDigit().foregroundStyle(.white)
+                    Text(vlc.elapsed).font(.caption).monospacedDigit()
+                        .foregroundStyle(.white).allowsHitTesting(false)
                     Slider(
-                        value: Binding(get: { vlc.position },
-                                       set: { vlc.seek(fraction: $0); scheduleHide() }),
-                        in: 0...1
+                        value: Binding(
+                            get: { isScrubbing ? scrubValue : vlc.position },
+                            set: { scrubValue = $0 }
+                        ),
+                        in: 0...1,
+                        onEditingChanged: { editing in
+                            isScrubbing = editing
+                            if editing { scrubValue = vlc.position }
+                            else { vlc.seek(fraction: scrubValue) }
+                            scheduleHide()
+                        }
                     )
                     .tint(.white)
                     .disabled(!vlc.seekable)
                     Text(vlc.remaining).font(.caption).monospacedDigit()
-                        .foregroundStyle(.white.opacity(0.8))
+                        .foregroundStyle(.white.opacity(0.8)).allowsHitTesting(false)
                 }
                 .padding(.horizontal, 16).padding(.bottom, 20)
             } else {
@@ -110,6 +124,7 @@ struct PlayerView: View {
                     Text("DIRETTA").font(.caption2).bold().foregroundStyle(.white)
                 }
                 .padding(.bottom, 24)
+                .allowsHitTesting(false)
             }
         }
         .background(

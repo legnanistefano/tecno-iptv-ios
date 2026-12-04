@@ -78,8 +78,10 @@ struct FavFilterButton: View {
         Button { on.toggle() } label: {
             Image(systemName: on ? "star.fill" : "star")
                 .foregroundStyle(on ? .yellow : .secondary)
-                .padding(.trailing, 12)
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
         }
+        .padding(.trailing, 4)
     }
 }
 

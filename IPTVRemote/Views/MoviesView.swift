@@ -64,16 +64,30 @@ struct MoviesView: View {
     }
 }
 
-// Card locandina riutilizzabile
+// Card locandina riutilizzabile: riempie la colonna della griglia e riserva
+// due righe al titolo, così le locandine restano allineate in alto e i nomi
+// lunghi non vengono troncati mentre resta spazio vuoto a lato.
 struct PosterCard: View {
     let title: String
     let image: String?
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Poster(url: image, width: 110, height: 160, corner: 10)
+        VStack(alignment: .leading, spacing: 6) {
+            AsyncImage(url: image.flatMap { URL(string: $0) }) { phase in
+                switch phase {
+                case .success(let img): img.resizable().scaledToFill()
+                default:
+                    Color.secondary.opacity(0.15)
+                        .overlay(Image(systemName: "film").foregroundStyle(.secondary))
+                }
+            }
+            .aspectRatio(2.0 / 3.0, contentMode: .fit)
+            .frame(maxWidth: .infinity)
+            .clipShape(RoundedRectangle(cornerRadius: 10))
+
             Text(title).font(.caption).lineLimit(2)
-                .frame(width: 110, alignment: .leading)
+                .frame(maxWidth: .infinity, minHeight: 30, alignment: .topLeading)
         }
+        .frame(maxWidth: .infinity, alignment: .top)
     }
 }
 

@@ -1,10 +1,8 @@
 import SwiftUI
-import AVKit
-import AVFoundation
-import XtreamKit
 
-/// Player a schermo intero. AVPlayer riproduce HLS (.m3u8) nativamente.
-/// Se `resumeKey` è valorizzato (film/episodio) salva e riprende la posizione.
+/// Player a schermo intero basato su VLC (vedi VLCPlayerView.swift).
+/// `live == true` nasconde la barra di scorrimento. Per i contenuti on-demand
+/// (`resumeKey` valorizzato) salva e riprende la posizione.
 struct PlayerView: View {
     let url: URL
     let title: String
@@ -13,62 +11,150 @@ struct PlayerView: View {
 
     @EnvironmentObject var app: AppState
     @Environment(\.dismiss) private var dismiss
-    @State private var player: AVPlayer?
-    @State private var observer: Any?
+    @StateObject private var vlc = VLCController()
+    @State private var showControls = true
+    @State private var hideTask: Task<Void, Never>?
 
     var body: some View {
-        ZStack(alignment: .topLeading) {
+        ZStack {
             Color.black.ignoresSafeArea()
+            VLCVideoSurface(controller: vlc).ignoresSafeArea()
 
-            if let player {
-                VideoPlayer(player: player).ignoresSafeArea()
-            } else {
-                ProgressView().tint(.white)
+            // Tocco sul video: mostra/nasconde i comandi.
+            Color.clear.contentShape(Rectangle())
+                .ignoresSafeArea()
+                .onTapGesture { toggleControls() }
+
+            if vlc.buffering && !vlc.failed {
+                ProgressView().tint(.white).scaleEffect(1.3)
             }
 
-            Button {
-                saveProgress()
-                dismiss()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.headline).padding(12)
-                    .background(.ultraThinMaterial, in: Circle())
+            if vlc.failed {
+                VStack(spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle")
+                        .font(.largeTitle).foregroundStyle(.orange)
+                    Text("Impossibile riprodurre questo flusso.")
+                        .foregroundStyle(.white)
+                    if live {
+                        Text("Prova a cambiare formato (HLS / MPEG-TS) in Impostazioni.")
+                            .font(.caption).foregroundStyle(.white.opacity(0.7))
+                            .multilineTextAlignment(.center)
+                    }
+                }
+                .padding()
             }
-            .padding(.top, 8).padding(.leading, 12)
+
+            if showControls { controls }
+        }
+        .statusBarHidden(true)
+        .onAppear { startPlayback() }
+        .onDisappear { teardown() }
+    }
+
+    private var controls: some View {
+        VStack {
+            HStack(alignment: .top) {
+                Button { teardown(); dismiss() } label: {
+                    Image(systemName: "xmark")
+                        .font(.headline).padding(12)
+                        .background(.ultraThinMaterial, in: Circle())
+                        .foregroundStyle(.white)
+                }
+                Spacer(minLength: 8)
+                Text(title)
+                    .font(.subheadline).lineLimit(1)
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12).padding(.vertical, 7)
+                    .background(.ultraThinMaterial, in: Capsule())
+                Spacer(minLength: 8)
+                Color.clear.frame(width: 44, height: 44)
+            }
+            .padding(.horizontal, 12).padding(.top, 8)
+
+            Spacer()
+
+            HStack(spacing: 40) {
+                if !live {
+                    Button { vlc.skip(-10) } label: { Image(systemName: "gobackward.10") }
+                }
+                Button { vlc.toggle() } label: {
+                    Image(systemName: vlc.playing ? "pause.fill" : "play.fill")
+                        .font(.system(size: 44))
+                }
+                if !live {
+                    Button { vlc.skip(30) } label: { Image(systemName: "goforward.30") }
+                }
+            }
+            .font(.title)
             .foregroundStyle(.white)
-        }
-        .onAppear { start() }
-        .onDisappear { saveProgress(); teardown() }
-    }
 
-    @MainActor private func start() {
-        let p = XtreamPlayer.makePlayer(url: url)
-        // Ripresa visione per i contenuti on-demand.
-        if !live, let key = resumeKey {
-            let secs = app.resumePosition(key)
-            if secs > 5 { p.seek(to: CMTime(seconds: secs, preferredTimescale: 1)) }
-            let st = app
-            observer = p.addPeriodicTimeObserver(
-                forInterval: CMTime(seconds: 10, preferredTimescale: 1), queue: .main
-            ) { time in
-                let s = time.seconds
-                guard s.isFinite else { return }
-                Task { @MainActor in st.setResume(key, seconds: s) }
+            Spacer()
+
+            if !live {
+                HStack(spacing: 10) {
+                    Text(vlc.elapsed).font(.caption).monospacedDigit().foregroundStyle(.white)
+                    Slider(
+                        value: Binding(get: { vlc.position },
+                                       set: { vlc.seek(fraction: $0); scheduleHide() }),
+                        in: 0...1
+                    )
+                    .tint(.white)
+                    .disabled(!vlc.seekable)
+                    Text(vlc.remaining).font(.caption).monospacedDigit()
+                        .foregroundStyle(.white.opacity(0.8))
+                }
+                .padding(.horizontal, 16).padding(.bottom, 20)
+            } else {
+                HStack(spacing: 6) {
+                    Circle().fill(.red).frame(width: 8, height: 8)
+                    Text("DIRETTA").font(.caption2).bold().foregroundStyle(.white)
+                }
+                .padding(.bottom, 24)
             }
         }
-        player = p
-        p.play()
+        .background(
+            LinearGradient(colors: [.black.opacity(0.55), .clear, .black.opacity(0.65)],
+                           startPoint: .top, endPoint: .bottom)
+                .ignoresSafeArea()
+                .allowsHitTesting(false)
+        )
+        .transition(.opacity)
     }
 
-    @MainActor private func saveProgress() {
-        guard !live, let key = resumeKey, let p = player else { return }
-        let s = p.currentTime().seconds
-        if s.isFinite { app.setResume(key, seconds: s) }
+    @MainActor private func startPlayback() {
+        VLCController.activateAudioSession()
+        let a = app, lv = live, rk = resumeKey
+        let start = (!lv && rk != nil) ? app.resumePosition(rk!) : 0
+        vlc.onTick = { secs in
+            guard !lv, let k = rk else { return }
+            Task { @MainActor in a.setResume(k, seconds: secs) }
+        }
+        vlc.configure(url: url, startSeconds: start)
+        vlc.play()
+        scheduleHide()
     }
 
     @MainActor private func teardown() {
-        if let o = observer { player?.removeTimeObserver(o); observer = nil }
-        player?.pause()
-        player = nil
+        hideTask?.cancel()
+        if !live, let k = resumeKey {
+            let s = vlc.currentSeconds
+            if s > 5 { app.setResume(k, seconds: s) }
+        }
+        vlc.stop()
+    }
+
+    @MainActor private func toggleControls() {
+        withAnimation { showControls.toggle() }
+        if showControls { scheduleHide() }
+    }
+
+    @MainActor private func scheduleHide() {
+        hideTask?.cancel()
+        hideTask = Task {
+            try? await Task.sleep(nanoseconds: 4_500_000_000)
+            if !Task.isCancelled {
+                await MainActor.run { withAnimation { showControls = false } }
+            }
+        }
     }
 }

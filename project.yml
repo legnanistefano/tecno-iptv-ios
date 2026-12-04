@@ -50,5 +50,28 @@ targets:
         SWIFT_VERSION: "5.7"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        ENABLE_BITCODE: NO
+        CLANG_CXX_LIBRARY: libc++
     dependencies:
       - package: XtreamKit
+      # Lettore universale (libVLC). Lo scarica la CI in Vendor/ prima della build.
+      - framework: Vendor/MobileVLCKit.xcframework
+        embed: true
+        codeSign: false
+      # Frameworks di sistema richiesti da MobileVLCKit (dal suo podspec).
+      - sdk: AVFoundation.framework
+      - sdk: AudioToolbox.framework
+      - sdk: CoreMedia.framework
+      - sdk: VideoToolbox.framework
+      - sdk: CoreText.framework
+      - sdk: CoreGraphics.framework
+      - sdk: QuartzCore.framework
+      - sdk: Security.framework
+      - sdk: CFNetwork.framework
+      - sdk: OpenGLES.framework
+      # Librerie di sistema richieste da MobileVLCKit.
+      - sdk: libc++.tbd
+      - sdk: libxml2.tbd
+      - sdk: libz.tbd
+      - sdk: libbz2.tbd
+      - sdk: libiconv.tbd

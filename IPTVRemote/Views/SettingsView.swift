@@ -31,7 +31,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Riproduzione")
                 } footer: {
-                    Text("HLS è lo standard su iPhone. Passa a MPEG-TS solo se un canale non parte in HLS; alcuni server offrono il live solo in .ts (che AVPlayer potrebbe non riprodurre).")
+                    Text("Il lettore VLC integrato riproduce sia HLS che MPEG-TS. Cambia formato solo se un canale non parte: alcuni server offrono la diretta in uno solo dei due.")
                 }
 
                 Section("Preferiti") {

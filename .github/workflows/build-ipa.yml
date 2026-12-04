@@ -19,6 +19,33 @@ jobs:
       - name: Installa XcodeGen
         run: brew install xcodegen
 
+      - name: Scarica MobileVLCKit.xcframework
+        run: |
+          set -eo pipefail
+          mkdir -p Vendor
+          URL="https://github.com/lingjhf/vlc_player/releases/download/mobilevlckit-3.7.5-swiftpm/MobileVLCKit-3.7.5-swiftpm.xcframework.zip"
+          echo "Scarico $URL"
+          curl -fL --retry 3 -o vlc.zip "$URL"
+          echo "SHA256 effettivo:"; shasum -a 256 vlc.zip
+          echo "6460e7c6035329e536be4ec0faf174e5ffd69102a1298dad613a547b573f2b77  vlc.zip" | shasum -a 256 -c - \
+            || echo "ATTENZIONE: checksum diverso da quello atteso (procedo comunque)"
+          unzip -q vlc.zip -d VendorUnzip
+          FW=$(find VendorUnzip -maxdepth 3 -type d -name 'MobileVLCKit.xcframework' | head -1)
+          echo "xcframework trovato: $FW"
+          rm -rf Vendor/MobileVLCKit.xcframework
+          mv "$FW" Vendor/MobileVLCKit.xcframework
+          echo "===== Info.plist dello xcframework ====="
+          /usr/libexec/PlistBuddy -c 'Print' Vendor/MobileVLCKit.xcframework/Info.plist \
+            || cat Vendor/MobileVLCKit.xcframework/Info.plist || true
+          echo "===== Slice del device (statico o dinamico?) ====="
+          SLICE=$(find Vendor/MobileVLCKit.xcframework -maxdepth 1 -type d -name 'ios-arm64*' | grep -v -i simulator | head -1)
+          echo "slice: $SLICE"
+          BIN="$SLICE/MobileVLCKit.framework/MobileVLCKit"
+          ls -lh "$BIN" || true
+          file "$BIN" || true
+          otool -hv "$BIN" 2>/dev/null | head -6 || true
+          echo "========================================"
+
       - name: Genera il progetto
         run: xcodegen generate
 

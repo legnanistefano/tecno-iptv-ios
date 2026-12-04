@@ -14,5 +14,10 @@ Payload/
 .swiftpm/
 .build/
 
+# Framework scaricato dalla CI (MobileVLCKit, ~300 MB)
+Vendor/
+VendorUnzip/
+vlc.zip
+
 # macOS
 .DS_Store

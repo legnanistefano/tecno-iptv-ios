@@ -492,9 +492,12 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
                                             didReceive response: UNNotificationResponse,
                                             withCompletionHandler completionHandler: @escaping () -> Void) {
         let streamId = response.notification.request.content.userInfo["streamId"] as? String
+        let scope = response.notification.request.content.userInfo["scope"] as? String
         if let streamId, !streamId.isEmpty,
            response.actionIdentifier == UNNotificationDefaultActionIdentifier {
             Task { @MainActor in
+                // Prima l'account: deve essere pronto quando RootView riceve il canale.
+                ReminderManager.shared.tappedScope = scope
                 ReminderManager.shared.tappedStreamID = streamId
                 ReminderManager.shared.pruneExpired()
             }

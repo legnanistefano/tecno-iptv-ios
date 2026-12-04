@@ -15,6 +15,9 @@ struct LiveTVView: View {
     @State private var now = Date()
     @State private var showCategoryManager = false
     @State private var openingPending = false
+    /// Guida TV aperta sopra la lista: la sua scheda canale si chiude da sola
+    /// a un promemoria, ma va lasciato il tempo all'animazione.
+    @State private var guideOpen = false
     @AppStorage("sortLive") private var sort = 0
 
     /// Categorie escluse: controllo genitori + nascoste a mano.
@@ -80,6 +83,8 @@ struct LiveTVView: View {
                 ToolbarItemGroup(placement: .navigationBarTrailing) {
                     NavigationLink {
                         GuideView(channels: filtered) { ch in play(ch) }
+                            .onAppear { guideOpen = true }
+                            .onDisappear { guideOpen = false }
                     } label: {
                         Image(systemName: "list.bullet.rectangle")
                     }
@@ -243,9 +248,13 @@ struct LiveTVView: View {
         }
         guard let id = app.pendingLiveStreamID else { return }
         app.pendingLiveStreamID = nil
-        // Un altro canale già aperto da questa scheda: chiudilo prima.
-        if launch != nil {
+        // Qualcosa già aperto da questa scheda (player, scheda canale con il suo player,
+        // gestione categorie): chiudi tutto prima, un'altra presentazione non potrebbe comparire.
+        // Con la Guida TV aperta si aspetta comunque: la sua scheda canale si sta chiudendo.
+        if launch != nil || sheetChannel != nil || showCategoryManager || guideOpen {
             launch = nil
+            sheetChannel = nil
+            showCategoryManager = false
             try? await Task.sleep(nanoseconds: 700_000_000)
         }
         let all = allVisible
@@ -417,7 +426,7 @@ struct ChannelSheet: View {
 
     // Campanella dei programmi futuri: tocco = "Ricordamelo" / "Annulla promemoria".
     private func reminderBell(_ e: XtreamEPGEntry) -> some View {
-        let on = reminders.isScheduled(streamId: channel.streamId, start: e.start)
+        let on = reminders.isScheduled(scope: app.listScope, streamId: channel.streamId, start: e.start)
         return Button { toggleReminder(e) } label: {
             Image(systemName: on ? "bell.fill" : "bell")
                 .foregroundStyle(on ? Color.yellow : Color.accentColor)
@@ -429,7 +438,7 @@ struct ChannelSheet: View {
     }
 
     @ViewBuilder private func reminderMenuButton(_ e: XtreamEPGEntry) -> some View {
-        if reminders.isScheduled(streamId: channel.streamId, start: e.start) {
+        if reminders.isScheduled(scope: app.listScope, streamId: channel.streamId, start: e.start) {
             Button { toggleReminder(e) } label: { Label("Annulla promemoria", systemImage: "bell.slash") }
         } else {
             Button { toggleReminder(e) } label: { Label("Ricordamelo", systemImage: "bell") }
@@ -437,10 +446,11 @@ struct ChannelSheet: View {
     }
 
     private func toggleReminder(_ e: XtreamEPGEntry) {
+        let scope = app.listScope
         let streamId = channel.streamId, name = channel.name
         let title = e.title, start = e.start
         Task { @MainActor in
-            let ok = await ReminderManager.shared.toggle(streamId: streamId, channelName: name,
+            let ok = await ReminderManager.shared.toggle(scope: scope, streamId: streamId, channelName: name,
                                                          title: title, start: start)
             if !ok { reminderDenied = true }
         }

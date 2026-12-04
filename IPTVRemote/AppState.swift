@@ -574,7 +574,7 @@ final class AppState: ObservableObject {
     private static let maxRecentChannels = 20
 
     /// Chiave dell'account attivo (server+utente, senza password): la stessa della cache del catalogo.
-    private var listScope: String {
+    var listScope: String {
         guard let acc = account else { return "nessuno" }
         let raw = Data("\(acc.server.lowercased())|\(acc.username)".utf8)
         return String(SHA256.hash(data: raw).map { String(format: "%02x", $0) }.joined().prefix(16))

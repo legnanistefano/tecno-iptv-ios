@@ -97,6 +97,8 @@ struct GuideView: View {
             }
         }
         .sheet(item: $detail) { ch in ChannelSheet(channel: ch) }
+        // Tocco su un promemoria: chiudi la scheda canale, Live TV deve poter aprire il player.
+        .onReceive(app.$pendingLiveStreamID) { id in if id != nil { detail = nil } }
         .task { app.ensureEPG() }
         .onAppear { reminders.pruneExpired() }
         .reminderDeniedAlert($reminderDenied)
@@ -124,7 +126,7 @@ struct GuideView: View {
     @ViewBuilder
     private func reminderMenuButton(_ ch: XtreamLiveStream, _ p: EPGProgram, prefix: String) -> some View {
         let suffix = prefix.isEmpty ? "" : ": " + prefix
-        if reminders.isScheduled(streamId: ch.streamId, start: p.start) {
+        if reminders.isScheduled(scope: app.listScope, streamId: ch.streamId, start: p.start) {
             Button { toggleReminder(ch, p) } label: {
                 Label("Annulla promemoria" + suffix, systemImage: "bell.slash")
             }
@@ -136,10 +138,11 @@ struct GuideView: View {
     }
 
     private func toggleReminder(_ ch: XtreamLiveStream, _ p: EPGProgram) {
+        let scope = app.listScope
         let streamId = ch.streamId, name = ch.name
         let title = p.title, start = p.start
         Task { @MainActor in
-            let ok = await ReminderManager.shared.toggle(streamId: streamId, channelName: name,
+            let ok = await ReminderManager.shared.toggle(scope: scope, streamId: streamId, channelName: name,
                                                          title: title, start: start)
             if !ok { reminderDenied = true }
         }
@@ -167,7 +170,7 @@ struct GuideView: View {
             Spacer(minLength: 0)
             if let p, p.start > now {
                 // Programma futuro: campanella "Ricordamelo" / "Annulla promemoria".
-                let on = reminders.isScheduled(streamId: ch.streamId, start: p.start)
+                let on = reminders.isScheduled(scope: app.listScope, streamId: ch.streamId, start: p.start)
                 Button { toggleReminder(ch, p) } label: {
                     Image(systemName: on ? "bell.fill" : "bell")
                         .font(.title3)

@@ -13,6 +13,9 @@ final class ReminderManager: ObservableObject {
 
     struct Reminder: Codable, Hashable, Identifiable {
         let id: String
+        /// Account su cui è stato fissato (`AppState.listScope`): gli id dei canali
+        /// si ripetono tra fornitori diversi.
+        let scope: String
         let streamId: String
         let channelName: String
         let title: String
@@ -37,6 +40,8 @@ final class ReminderManager: ObservableObject {
 
     /// Canale di un promemoria appena toccato, in attesa che l'interfaccia lo apra.
     @Published var tappedStreamID: String?
+    /// Account del promemoria toccato (impostato prima di `tappedStreamID`).
+    var tappedScope: String?
 
     private let defaults = UserDefaults.standard
     private static let storeKey = "programReminders"
@@ -56,31 +61,32 @@ final class ReminderManager: ObservableObject {
 
     // MARK: - API
 
-    /// Identificativo stabile per (canale, inizio programma).
-    static func identifier(streamId: String, start: Date) -> String {
-        "promemoria.\(streamId).\(Int(start.timeIntervalSince1970))"
+    /// Identificativo stabile per (account, canale, inizio programma).
+    static func identifier(scope: String, streamId: String, start: Date) -> String {
+        "promemoria.\(scope).\(streamId).\(Int(start.timeIntervalSince1970))"
     }
 
-    func isScheduled(streamId: String, start: Date) -> Bool {
-        reminders[Self.identifier(streamId: streamId, start: start)] != nil
+    func isScheduled(scope: String, streamId: String, start: Date) -> Bool {
+        reminders[Self.identifier(scope: scope, streamId: streamId, start: start)] != nil
     }
 
     /// Fissa il promemoria. Restituisce `false` se le notifiche sono negate
     /// (la vista mostra la spiegazione con il pulsante per le Impostazioni).
     @discardableResult
-    func add(streamId: String, channelName: String, title: String, start: Date) async -> Bool {
+    func add(scope: String, streamId: String, channelName: String, title: String, start: Date) async -> Bool {
         guard start > Date() else { return true }      // programma già iniziato: niente da fare
         guard await ensureAuthorization() else { return false }
-        let r = Reminder(id: Self.identifier(streamId: streamId, start: start),
-                         streamId: streamId, channelName: channelName, title: title, start: start)
+        let r = Reminder(id: Self.identifier(scope: scope, streamId: streamId, start: start),
+                         scope: scope, streamId: streamId, channelName: channelName,
+                         title: title, start: start)
         reminders[r.id] = r
         persist()
         enqueue(r)
         return true
     }
 
-    func cancel(streamId: String, start: Date) {
-        let id = Self.identifier(streamId: streamId, start: start)
+    func cancel(scope: String, streamId: String, start: Date) {
+        let id = Self.identifier(scope: scope, streamId: streamId, start: start)
         reminders[id] = nil
         persist()
         let center = UNUserNotificationCenter.current()
@@ -90,12 +96,13 @@ final class ReminderManager: ObservableObject {
 
     /// Aggiunge o toglie il promemoria. `false` = notifiche negate.
     @discardableResult
-    func toggle(streamId: String, channelName: String, title: String, start: Date) async -> Bool {
-        if isScheduled(streamId: streamId, start: start) {
-            cancel(streamId: streamId, start: start)
+    func toggle(scope: String, streamId: String, channelName: String, title: String, start: Date) async -> Bool {
+        if isScheduled(scope: scope, streamId: streamId, start: start) {
+            cancel(scope: scope, streamId: streamId, start: start)
             return true
         }
-        return await add(streamId: streamId, channelName: channelName, title: title, start: start)
+        return await add(scope: scope, streamId: streamId, channelName: channelName,
+                         title: title, start: start)
     }
 
     /// Toglie i promemoria di programmi già iniziati.
@@ -136,7 +143,7 @@ final class ReminderManager: ObservableObject {
         content.title = mins > 0 ? "Tra \(mins) min su \(r.channelName)" : "Inizia ora su \(r.channelName)"
         content.body = "\(r.title) · \(Fmt.clock(r.start))"
         content.sound = .default
-        content.userInfo = ["streamId": r.streamId]
+        content.userInfo = ["streamId": r.streamId, "scope": r.scope]
 
         let trigger = UNTimeIntervalNotificationTrigger(timeInterval: max(1, fire.timeIntervalSince(now)),
                                                         repeats: false)

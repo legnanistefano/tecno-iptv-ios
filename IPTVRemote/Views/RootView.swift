@@ -59,7 +59,18 @@ struct MainTabView: View {
         // finché questa vista non compare): vai su Live TV e apri il canale.
         .onReceive(ReminderManager.shared.$tappedStreamID) { id in
             guard let id else { return }
-            ReminderManager.shared.tappedStreamID = nil
+            let scope = ReminderManager.shared.tappedScope
+            ReminderManager.shared.tappedScope = nil
+            // @Published avvisa prima di salvare il nuovo valore: azzerarlo qui dentro
+            // verrebbe sovrascritto e il canale si riaprirebbe alla prossima ricostruzione
+            // della vista (es. cambio account). Lo si azzera subito dopo, fuori dalla notifica.
+            Task { @MainActor in
+                if ReminderManager.shared.tappedStreamID == id {
+                    ReminderManager.shared.tappedStreamID = nil
+                }
+            }
+            // Promemoria di un altro account: non aprire un canale a caso di quello attivo.
+            guard scope == app.listScope else { return }
             tab = .live
             app.pendingLiveStreamID = id
         }

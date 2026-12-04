@@ -13,11 +13,24 @@ struct MoviesView: View {
 
     private let colsGrid = [GridItem(.adaptive(minimum: 110), spacing: 12)]
 
+    @AppStorage("sortVOD") private var sort = 0
+
+    private var hidden: Set<String> { app.hiddenCategoryIDs(cats) }
+    private var visibleCats: [XtreamCategory] { cats.filter { !hidden.contains($0.id) } }
+
     private var filtered: [XtreamVODStream] {
-        items.filter { m in
+        let h = hidden
+        let list = items.filter { m in
+            !h.contains(m.categoryId ?? "") &&
             (selectedCat == nil || m.categoryId == selectedCat) &&
             (!onlyFav || app.isFavorite("movie", m.streamId)) &&
             (search.isEmpty || m.name.localizedCaseInsensitiveContains(search))
+        }
+        switch sort {
+        case 1: return CatalogSort.byName(list) { $0.name }
+        case 2: return CatalogSort.byRecent(list) { $0.streamId }
+        case 3: return CatalogSort.byRating(list) { $0.rating }
+        default: return list
         }
     }
 
@@ -30,11 +43,14 @@ struct MoviesView: View {
                 case .loaded:
                     VStack(spacing: 0) {
                         HStack {
-                            CategoryChips(categories: cats, selected: $selectedCat)
+                            CategoryChips(categories: visibleCats, selected: $selectedCat)
                             FavFilterButton(on: $onlyFav)
                         }
                         CatalogStatusLine(kind: .vod, count: filtered.count, noun: "film")
                         ScrollView {
+                            if selectedCat == nil && search.isEmpty && !onlyFav {
+                                ContinueWatchingRail(kind: "movie")
+                            }
                             LazyVGrid(columns: colsGrid, spacing: 14) {
                                 ForEach(filtered) { m in
                                     NavigationLink { MovieDetailView(movie: m) } label: {
@@ -53,13 +69,19 @@ struct MoviesView: View {
             .navigationTitle("Film")
             .searchable(text: $search, prompt: "Cerca un film")
             .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
+                ToolbarItemGroup(placement: .navigationBarTrailing) {
+                    SortMenu(selection: $sort, options: ["Predefinito", "Nome (A-Z)", "Aggiunti di recente", "Voto"])
                     RefreshButton(kind: .vod) { await load(force: true) }
                 }
             }
             .settingsToolbar()
         }
         .task { if case .idle = state { await load() } }
+        // "Aggiorna adesso" dalle Impostazioni o da un'altra scheda: mostra la lista nuova.
+        .onChange(of: app.catalogUpdated[.vod]) { _ in
+            if case .loaded = state { Task { await load() } }
+        }
+        .onChange(of: hidden) { h in if let c = selectedCat, h.contains(c) { selectedCat = nil } }
     }
 
     /// Prima la copia salvata (subito), poi, se è vecchia, l'aggiornamento dal server.
@@ -194,9 +216,10 @@ struct MovieDetailView: View {
     }
 
     private func play() {
+        let ext = info?.containerExtension ?? movie.containerExtension
+        app.noteWatching(resumeKey, title: movie.name, poster: info?.cover ?? movie.icon, kind: "movie", ext: ext)
         // Se è stato scaricato, riproduci il FILE LOCALE (niente rete).
         if let local = downloads.localURL(for: resumeKey) { playURL = local; return }
-        let ext = info?.containerExtension ?? movie.containerExtension
         guard let url = app.client?.movieURL(streamId: movie.streamId, ext: ext) else { return }
         playURL = url
     }

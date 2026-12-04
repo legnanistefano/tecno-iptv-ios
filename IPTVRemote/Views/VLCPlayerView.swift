@@ -46,12 +46,12 @@ final class VLCController: NSObject, ObservableObject {
     @Published var currentAudioIndex: Int32 = -1
     @Published var currentSubtitleIndex: Int32 = -1
 
-    /// Secondi trascorsi, per salvare la ripresa visione (solo on-demand).
-    var onTick: ((Double) -> Void)?
+    /// (secondi trascorsi, durata) per salvare la ripresa visione (solo on-demand).
+    var onTick: ((Double, Double) -> Void)?
 
     private var startMs: Int32 = 0
     private var didResume = false
-    private var sourceURL: URL?
+    private(set) var sourceURL: URL?
     private var isLive = false
     private var userStopped = false       // true quando l'utente chiude il player
     private var isRestarting = false      // ignora il .stopped generato da noi
@@ -98,10 +98,10 @@ final class VLCController: NSObject, ObservableObject {
         player.play()
     }
 
-    /// "Riprova" manuale dopo un errore definitivo.
-    func retryNow() {
+    /// "Riprova" manuale dopo un errore (o ritorno dalla modalità AirPlay).
+    func retryNow(at seconds: Double? = nil) {
         guard let url = sourceURL else { return }
-        let resume = isLive ? 0 : lastSeconds
+        let resume = isLive ? 0 : (seconds ?? lastSeconds)
         retryWork?.cancel(); retryWork = nil
         isRestarting = true
         player.stop()
@@ -149,6 +149,11 @@ final class VLCController: NSObject, ObservableObject {
         player.time = VLCTime(int: max(0, cur + seconds * 1000))
     }
     var currentSeconds: Double { Double(player.time.intValue) / 1000.0 }
+    /// Durata totale (0 se sconosciuta, es. diretta).
+    var durationSeconds: Double {
+        guard let ms = player.media?.length.intValue, ms > 0 else { return 0 }
+        return Double(ms) / 1000.0
+    }
 
     // MARK: - riconnessione automatica (backoff 1,2,4,8,15,15 s)
 
@@ -287,7 +292,7 @@ extension VLCController: VLCMediaPlayerDelegate {
             self.remaining = self.player.remainingTime?.stringValue ?? ""
             self.seekable = self.player.isSeekable
             self.lastSeconds = self.currentSeconds
-            self.onTick?(self.currentSeconds)
+            self.onTick?(self.currentSeconds, self.durationSeconds)
         }
     }
 }

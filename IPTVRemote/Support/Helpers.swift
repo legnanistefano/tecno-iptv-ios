@@ -170,3 +170,33 @@ struct SettingsToolbar: ViewModifier {
 extension View {
     func settingsToolbar() -> some View { modifier(SettingsToolbar()) }
 }
+
+/// Menu "Ordina" per le liste (scelta salvata con @AppStorage dal chiamante).
+struct SortMenu: View {
+    @Binding var selection: Int
+    let options: [String]
+
+    var body: some View {
+        Menu {
+            Picker("Ordina", selection: $selection) {
+                ForEach(options.indices, id: \.self) { i in Text(options[i]).tag(i) }
+            }
+        } label: {
+            Image(systemName: "arrow.up.arrow.down")
+        }
+        .accessibilityLabel("Ordina")
+    }
+}
+
+/// Ordinamenti comuni (i numeri crescono con l'aggiunta al catalogo: id alto = recente).
+enum CatalogSort {
+    static func byName<T>(_ items: [T], _ name: (T) -> String) -> [T] {
+        items.sorted { name($0).localizedCaseInsensitiveCompare(name($1)) == .orderedAscending }
+    }
+    static func byRecent<T>(_ items: [T], _ id: (T) -> String) -> [T] {
+        items.sorted { (Int(id($0)) ?? 0) > (Int(id($1)) ?? 0) }
+    }
+    static func byRating<T>(_ items: [T], _ rating: (T) -> String?) -> [T] {
+        items.sorted { (Double(rating($0) ?? "") ?? 0) > (Double(rating($1) ?? "") ?? 0) }
+    }
+}

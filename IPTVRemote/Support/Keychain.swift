@@ -4,9 +4,9 @@ import Security
 /// Salvataggio sicuro dell'account in Keychain (mai in chiaro in UserDefaults).
 enum Keychain {
     private static let service = "it.iptvremote.account"
-    private static let key = "xtream.account"
+    static let key = "xtream.account"
 
-    static func save(_ data: Data) {
+    static func save(_ data: Data, key: String = Keychain.key) {
         let q: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -19,7 +19,7 @@ enum Keychain {
         SecItemAdd(add as CFDictionary, nil)
     }
 
-    static func load() -> Data? {
+    static func load(key: String = Keychain.key) -> Data? {
         let q: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -32,7 +32,7 @@ enum Keychain {
         return out as? Data
     }
 
-    static func delete() {
+    static func delete(key: String = Keychain.key) {
         let q: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,

@@ -259,7 +259,13 @@ final class DownloadManager: NSObject, ObservableObject {
     // MARK: Mutazioni sul main actor (chiamate dai callback)
 
     private func markCompleted(fileName: String) {
-        guard let i = idx(fileName: fileName) else { return }
+        guard let i = idx(fileName: fileName) else {
+            // Eliminato mentre il download finiva: niente file orfani sul telefono.
+            try? FileManager.default.removeItem(at: DownloadPaths.filesDir.appendingPathComponent(fileName))
+            cancelRequested.remove(fileName)
+            pauseRequested.remove(fileName)
+            return
+        }
         items[i].state = .completed
         items[i].fractionCompleted = 1
         let size = fileSize(items[i].fileURL)
@@ -303,13 +309,21 @@ final class DownloadManager: NSObject, ObservableObject {
 
     private func handleCompletion(fileName: String, cancelled: Bool, resumeData: Data?, message: String) {
         if cancelled {
-            if pauseRequested.contains(fileName) {
-                if let d = resumeData { saveResumeData(fileName: fileName, data: d) }
-                markPaused(fileName: fileName)
-                return
+            // Eliminazione chiesta dall'utente: l'elemento è già fuori dal modello.
+            if cancelRequested.remove(fileName) != nil { pauseRequested.remove(fileName); return }
+            guard let i = idx(fileName: fileName) else { pauseRequested.remove(fileName); return }
+            // Pausa, oppure annullamento da parte di iOS (app chiusa dal multitasking,
+            // poche risorse...): conserva i dati per riprendere da dove era arrivato.
+            if let d = resumeData { saveResumeData(fileName: fileName, data: d) }
+            pauseRequested.remove(fileName)
+            if hasResumeData(fileName: fileName) {
+                items[i].state = .paused
+                items[i].errorMessage = nil
+            } else {
+                items[i].state = .failed
+                items[i].errorMessage = "Interrotto: tocca ↻ per riprovare"
             }
-            // Annullamento esplicito: elemento già rimosso dal modello.
-            cancelRequested.remove(fileName)
+            save()
             return
         }
         // Errore reale: conserva eventuali dati di ripresa per riprovare.
@@ -386,6 +400,18 @@ extension DownloadManager: URLSessionDownloadDelegate {
                                 downloadTask: URLSessionDownloadTask,
                                 didFinishDownloadingTo location: URL) {
         guard let name = downloadTask.taskDescription else { return }
+        // Un errore HTTP (401/403/404/5xx, "troppe connessioni"...) arriva qui come un
+        // download "riuscito" della pagina di errore: non va salvato come film.
+        if let http = downloadTask.response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            let code = http.statusCode
+            Task { @MainActor in self.markFailed(fileName: name, message: "Errore del server (HTTP \(code))") }
+            return
+        }
+        if let mime = downloadTask.response?.mimeType?.lowercased(),
+           mime.hasPrefix("text/") || mime.contains("json") {
+            Task { @MainActor in self.markFailed(fileName: name, message: "Il server ha risposto con un errore, non con il video") }
+            return
+        }
         let dest = DownloadPaths.filesDir.appendingPathComponent(name)
         let fm = FileManager.default
         do {

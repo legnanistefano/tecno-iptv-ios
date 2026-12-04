@@ -4,7 +4,7 @@ import FoundationNetworking
 #endif
 
 /// Account Xtream Codes (quello dato dal fornitore IPTV).
-public struct XtreamAccount: Codable, Equatable {
+public struct XtreamAccount: Codable, Hashable, Sendable {
     public var server: String   // es. "http://host:8080" (anche senza http:// o con /player_api.php)
     public var username: String
     public var password: String

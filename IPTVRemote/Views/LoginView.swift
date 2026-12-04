@@ -29,6 +29,22 @@ struct LoginView: View {
                     Text("Sono i dati che ti ha dato il fornitore IPTV: server, utente e password.")
                 }
 
+                if app.savedAccounts.count > 0 {
+                    Section("Account salvati") {
+                        ForEach(app.savedAccounts, id: \.self) { acc in
+                            Button {
+                                Task { await app.switchAccount(acc) }
+                            } label: {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(acc.username)
+                                    Text(acc.server).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                }
+                            }
+                            .disabled(app.phase == .loggingIn)
+                        }
+                    }
+                }
+
                 if let err = app.loginError {
                     Section { Text(err).foregroundStyle(.red) }
                 }
@@ -46,7 +62,7 @@ struct LoginView: View {
                     .disabled(!canSubmit)
                 }
             }
-            .navigationTitle("IPTV Remote")
+            .navigationTitle("Tecno")
             .onAppear {
                 if let a = app.account { server = a.server; username = a.username; password = a.password }
             }

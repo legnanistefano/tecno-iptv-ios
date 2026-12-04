@@ -21,7 +21,15 @@ struct SettingsView: View {
                     if let max = info?.maxConnections {
                         row("Connessioni", "\(info?.activeConnections ?? 0) di \(max)")
                     }
+                    NavigationLink {
+                        AccountsView()
+                    } label: {
+                        Label(app.savedAccounts.count > 1 ? "Cambia account (\(app.savedAccounts.count))" : "Aggiungi o cambia account",
+                              systemImage: "person.2")
+                    }
                 }
+
+                ParentalSettingsSection()
 
                 Section {
                     Picker("Formato canali live", selection: Binding(

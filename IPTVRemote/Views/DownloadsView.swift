@@ -4,6 +4,7 @@ import XtreamKit
 /// Scheda "Download": elenco dei contenuti offline con stato, avanzamento,
 /// pausa/ripresa, eliminazione e riproduzione dal file locale.
 struct DownloadsView: View {
+    @EnvironmentObject var app: AppState
     @EnvironmentObject var downloads: DownloadManager
     @State private var playing: DownloadItem?
 
@@ -19,7 +20,12 @@ struct DownloadsView: View {
                 } else {
                     List {
                         ForEach(sorted) { item in
-                            DownloadRow(item: item) { playing = item }
+                            DownloadRow(item: item) {
+                                app.noteWatching(item.id, title: item.title, poster: item.poster,
+                                                 kind: item.id.hasPrefix("ep:") ? "ep" : "movie",
+                                                 ext: item.fileURL.pathExtension)
+                                playing = item
+                            }
                         }
                     }
                     .listStyle(.plain)

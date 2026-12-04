@@ -12,13 +12,21 @@ struct LiveTVView: View {
     @State private var state: LoadState<Void> = .idle
     @State private var sheetChannel: XtreamLiveStream?
     @State private var launch: LiveLaunch?
+    @State private var now = Date()
+    @AppStorage("sortLive") private var sort = 0
+
+    private var hidden: Set<String> { app.hiddenCategoryIDs(cats) }
+    private var visibleCats: [XtreamCategory] { cats.filter { !hidden.contains($0.id) } }
 
     private var filtered: [XtreamLiveStream] {
-        items.filter { ch in
+        let h = hidden
+        let list = items.filter { ch in
+            !h.contains(ch.categoryId ?? "") &&
             (selectedCat == nil || ch.categoryId == selectedCat) &&
             (!onlyFav || app.isFavorite("live", ch.streamId)) &&
             (search.isEmpty || ch.name.localizedCaseInsensitiveContains(search))
         }
+        return sort == 1 ? CatalogSort.byName(list) { $0.name } : list
     }
 
     var body: some View {
@@ -30,7 +38,7 @@ struct LiveTVView: View {
                 case .loaded:
                     VStack(spacing: 0) {
                         HStack {
-                            CategoryChips(categories: cats, selected: $selectedCat)
+                            CategoryChips(categories: visibleCats, selected: $selectedCat)
                             FavFilterButton(on: $onlyFav)
                         }
                         CatalogStatusLine(kind: .live, count: filtered.count, noun: "canali")
@@ -54,13 +62,26 @@ struct LiveTVView: View {
             .navigationTitle("Live TV")
             .searchable(text: $search, prompt: "Cerca un canale")
             .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
+                ToolbarItemGroup(placement: .navigationBarTrailing) {
+                    NavigationLink {
+                        GuideView(channels: filtered) { ch in play(ch) }
+                    } label: {
+                        Image(systemName: "list.bullet.rectangle")
+                    }
+                    .accessibilityLabel("Guida TV")
+                    SortMenu(selection: $sort, options: ["Ordine del fornitore", "Nome (A-Z)"])
                     RefreshButton(kind: .live) { await load(force: true) }
                 }
             }
             .settingsToolbar()
         }
         .task { if case .idle = state { await load() } }
+        // "Aggiorna adesso" dalle Impostazioni o da un'altra scheda: mostra la lista nuova.
+        .onChange(of: app.catalogUpdated[.live]) { _ in
+            if case .loaded = state { Task { await load() } }
+        }
+        .onReceive(Timer.publish(every: 60, on: .main, in: .common).autoconnect()) { now = $0 }
+        .onChange(of: hidden) { h in if let c = selectedCat, h.contains(c) { selectedCat = nil } }
         .sheet(item: $sheetChannel) { ch in ChannelSheet(channel: ch) }
         .fullScreenCover(item: $launch) { l in
             PlayerView(url: l.url, title: l.channels[l.index].name, live: true,
@@ -71,7 +92,16 @@ struct LiveTVView: View {
     private func row(_ ch: XtreamLiveStream) -> some View {
         HStack(spacing: 12) {
             Poster(url: ch.icon, contentMode: .fit)
-            Text(ch.name).lineLimit(2)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(ch.name).lineLimit(1)
+                if let p = app.epg.current(for: ch.epgChannelId, at: now) {
+                    Text(p.title).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    ProgressView(value: p.progress(at: now))
+                        .tint(.accentColor)
+                        .scaleEffect(x: 1, y: 0.6, anchor: .center)
+                        .frame(maxWidth: 160)
+                }
+            }
             Spacer(minLength: 4)
             if app.isFavorite("live", ch.streamId) {
                 Image(systemName: "star.fill").foregroundStyle(.yellow).font(.caption)
@@ -106,6 +136,7 @@ struct LiveTVView: View {
             let r = try await app.live(force: force)
             cats = r.cats; items = r.items
             state = .loaded(())
+            app.ensureEPG()          // "ora in onda" sotto ogni canale
             if !force && app.isStale(.live), let n = try? await app.live(force: true) {
                 cats = n.cats; items = n.items
             }

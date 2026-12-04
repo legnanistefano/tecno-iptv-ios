@@ -50,6 +50,10 @@ struct PlayerView: View {
     @State private var hudTask: Task<Void, Never>?
     @State private var seekFlash = 0            // -1 indietro, +1 avanti
     @State private var landscape = false
+    @State private var airPlay: AirPlayLaunch?
+    @State private var started = false
+
+    private struct AirPlayLaunch: Equatable { let url: URL; let start: Double }
 
     private enum DragAxis { case horizontal, brightness, volume }
     private struct HUD: Equatable { let icon: String; let value: Float }
@@ -76,6 +80,14 @@ struct PlayerView: View {
                 }
                 if showChannelList && canZap {
                     channelPanel(geo).transition(.move(edge: .trailing))
+                }
+                if let a = airPlay {
+                    AirPlayPlayerView(url: a.url, title: currentTitle, startSeconds: a.start) { secs in
+                        airPlay = nil
+                        vlc.retryNow(at: live ? nil : secs)     // torna al lettore VLC sull'iPhone
+                    }
+                    .transition(.opacity)
+                    .zIndex(10)
                 }
             }
             .onChange(of: geo.size) { _ in
@@ -267,7 +279,10 @@ struct PlayerView: View {
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(currentTitle).font(.headline).lineLimit(1)
-                if canZap {
+                if let p = nowOnAir {
+                    Text("Ora: \(p.title) · \(Fmt.clock(p.start))–\(Fmt.clock(p.stop))")
+                        .font(.caption2).foregroundStyle(.white.opacity(0.75)).lineLimit(1)
+                } else if canZap {
                     Text("Canale \(index + 1) di \(channels.count)")
                         .font(.caption2).foregroundStyle(.white.opacity(0.7))
                 }
@@ -282,21 +297,29 @@ struct PlayerView: View {
                     showChannelList.toggle(); scheduleHide()
                 }
             }
-            roundButton("captions.bubble", label: "Audio e sottotitoli") {
-                showTracks = true; scheduleHide()
-            }
-            Button {
-                vlc.cycleFit(); showToast(vlc.fit.label); scheduleHide()
-            } label: {
-                Text(vlc.fit.label)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .frame(minWidth: 44, minHeight: 40)
-                    .padding(.horizontal, 6)
-                    .background(.ultraThinMaterial, in: Capsule())
-            }
-            .accessibilityLabel("Formato video \(vlc.fit.label)")
+            roundButton("airplayvideo", label: "Trasmetti su TV o auto") { startAirPlay() }
             roundButton(landscape ? "iphone" : "iphone.landscape", label: "Ruota") { rotate() }
+            Menu {
+                Button { showTracks = true } label: {
+                    Label("Audio e sottotitoli", systemImage: "captions.bubble")
+                }
+                Section("Formato video") {
+                    ForEach(VideoFit.allCases, id: \.self) { f in
+                        Button {
+                            vlc.applyVideoFit(f); showToast(f.label)
+                        } label: {
+                            if f == vlc.fit { Label(f.label, systemImage: "checkmark") } else { Text(f.label) }
+                        }
+                    }
+                }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 40, height: 40)
+                    .background(.ultraThinMaterial, in: Circle())
+            }
+            .accessibilityLabel("Altre opzioni")
         }
     }
 
@@ -421,6 +444,30 @@ struct PlayerView: View {
 
     // MARK: - azioni
 
+    /// Programma in onda sul canale corrente (dalla guida TV, se scaricata).
+    private var nowOnAir: EPGProgram? {
+        guard live, index < channels.count else { return nil }
+        return app.epg.current(for: channels[index].epgChannelId)
+    }
+
+    /// Passa al lettore di sistema per AirPlay (TV, o schermo dell'auto da fermi).
+    private func startAirPlay() {
+        let src: URL?
+        if live, index < channels.count {
+            src = app.client?.liveURL(streamId: channels[index].streamId, format: .m3u8)
+        } else {
+            src = vlc.sourceURL.flatMap { AirPlayPlayerView.compatibleURL($0) }
+        }
+        guard let u = src else {
+            showToast("MKV/AVI non si possono trasmettere: solo sull'iPhone")
+            return
+        }
+        let pos = live ? 0 : vlc.currentSeconds
+        vlc.stop()
+        showControls = false
+        airPlay = AirPlayLaunch(url: u, start: pos)
+    }
+
     private func zap(_ delta: Int) {
         guard canZap, delta != 0 else { return }
         let n = channels.count
@@ -464,15 +511,17 @@ struct PlayerView: View {
     }
 
     private func startPlayback() {
+        guard !started else { return }
+        started = true
         index = channels.isEmpty ? 0 : min(max(channelIndex, 0), channels.count - 1)
         currentTitle = title
         UIApplication.shared.isIdleTimerDisabled = true      // lo schermo non si spegne durante la visione
         VLCController.activateAudioSession()
         let a = app, lv = live, rk = resumeKey
         let start = (!lv && rk != nil) ? app.resumePosition(rk!) : 0
-        vlc.onTick = { secs in
+        vlc.onTick = { secs, dur in
             guard !lv, let k = rk else { return }
-            Task { @MainActor in a.setResume(k, seconds: secs) }
+            Task { @MainActor in a.setResume(k, seconds: secs, duration: dur) }
         }
         vlc.configure(url: url, startSeconds: start, live: live)
         vlc.play()
@@ -486,7 +535,8 @@ struct PlayerView: View {
         hideTask?.cancel(); zapTask?.cancel(); toastTask?.cancel(); hudTask?.cancel()
         if !live, let k = resumeKey {
             let s = vlc.currentSeconds
-            if s > 5 { app.setResume(k, seconds: s) }
+            if s > 5 { app.setResume(k, seconds: s, duration: vlc.durationSeconds) }
+            app.commitResume()
         }
         vlc.stop()
         UIApplication.shared.isIdleTimerDisabled = false

@@ -26,6 +26,29 @@ enum CatalogKind: String, CaseIterable, Identifiable {
     }
 }
 
+/// Dati per la fila "Continua a guardare".
+struct ResumeMeta: Codable, Equatable {
+    var title: String
+    var poster: String?
+    var kind: String          // "movie" | "ep"
+    var ext: String?
+    var seconds: Double = 0
+    var duration: Double = 0
+    var updatedAt = Date()
+
+    var remainingLabel: String {
+        guard duration > 0 else { return "Ripresa da \(Self.clock(seconds))" }
+        let left = max(0, duration - seconds)
+        return left >= 3600 ? "Mancano \(Int(left / 3600)) h \(Int(left.truncatingRemainder(dividingBy: 3600) / 60)) min"
+                            : "Mancano \(max(1, Int(left / 60))) min"
+    }
+    static func clock(_ s: Double) -> String {
+        let t = Int(s)
+        return t >= 3600 ? String(format: "%d:%02d:%02d", t / 3600, (t % 3600) / 60, t % 60)
+                         : String(format: "%d:%02d", t / 60, t % 60)
+    }
+}
+
 /// Stato globale: account, sessione, preferiti, ripresa visione e cache del catalogo.
 @MainActor
 final class AppState: ObservableObject {
@@ -38,6 +61,25 @@ final class AppState: ObservableObject {
     @Published var loginError: String?
 
     @Published private(set) var favorites: Set<String> = []
+
+    // Account salvati (passaggio rapido fra più abbonamenti).
+    @Published private(set) var savedAccounts: [XtreamAccount] = []
+
+    // Guida TV (XMLTV) indicizzata per epg_channel_id.
+    @Published private(set) var epg = EPGIndex()
+    @Published private(set) var epgLoading = false
+    private var epgTask: Task<Void, Never>?
+    private var epgToken = UUID()
+
+    // Controllo genitori.
+    @Published private(set) var parentalEnabled = false
+    @Published private(set) var adultUnlocked = false
+    private var pinHash: String?
+
+    // "Continua a guardare": aggiornato in memoria a ogni secondo di visione,
+    // pubblicato (ridisegno delle schede) solo quando il player si chiude.
+    private var resumeMeta: [String: ResumeMeta] = [:]
+    private var resumeSaveTask: Task<Void, Never>?
     @Published var preferredFormat: XtreamStreamFormat = .m3u8 {
         didSet { persistFormat(); rebuildClient() }
     }
@@ -69,6 +111,9 @@ final class AppState: ObservableObject {
            let acc = try? JSONDecoder().decode(XtreamAccount.self, from: data) {
             account = acc
             client = XtreamClient(account: acc, liveFormat: preferredFormat)
+            if !savedAccounts.contains(where: { $0.server == acc.server && $0.username == acc.username }) {
+                rememberAccount(acc)
+            }
             loadCatalogDates()
             Task { await resumeLogin() }
         }
@@ -86,6 +131,8 @@ final class AppState: ObservableObject {
             let resp = try await c.login()
             account = acc; client = c; userInfo = resp.userInfo
             if let data = try? JSONEncoder().encode(acc) { Keychain.save(data) }
+            rememberAccount(acc)
+            epg = EPGIndex(); epgTask?.cancel(); epgTask = nil; epgLoading = false; epgToken = UUID()
             resetCaches()
             loadCatalogDates()
             phase = .loggedIn
@@ -117,6 +164,7 @@ final class AppState: ObservableObject {
     func logout() {
         if let dir = catalogDir { try? FileManager.default.removeItem(at: dir) }
         Keychain.delete()
+        epg = EPGIndex(); epgTask?.cancel(); epgTask = nil; epgLoading = false; epgToken = UUID()
         account = nil; client = nil; userInfo = nil; loginError = nil
         resetCaches()
         phase = .loggedOut
@@ -191,25 +239,31 @@ final class AppState: ObservableObject {
         if let t = inflight[kind] { return try await t.value }
         let t = Task { @MainActor [weak self] in
             guard let self else { return }
+            let acc = self.account
             switch kind {
             case .live:
                 let r: (cats: [XtreamCategory], items: [XtreamLiveStream]) = try await self.networkLoad(.live)
+                guard self.account == acc else { return }
                 self.liveCache = r
             case .vod:
                 let r: (cats: [XtreamCategory], items: [XtreamVODStream]) = try await self.networkLoad(.vod)
+                guard self.account == acc else { return }
                 self.vodCache = r
             case .series:
                 let r: (cats: [XtreamCategory], items: [XtreamSeries]) = try await self.networkLoad(.series)
+                guard self.account == acc else { return }
                 self.seriesCache = r
             }
         }
         inflight[kind] = t
-        defer { inflight[kind] = nil }
+        defer { if inflight[kind] == t { inflight[kind] = nil } }
         try await t.value
     }
 
     private func networkLoad<C: Decodable & Sendable, I: Decodable & Sendable>(_ kind: CatalogKind) async throws -> (cats: [C], items: [I]) {
         guard let cl = client else { throw XtreamError.notAuthenticated }
+        let acc = account
+        let dir = catalogDir          // cartella dell'account di PARTENZA
         refreshing.insert(kind)
         defer { refreshing.remove(kind) }
         do {
@@ -217,7 +271,8 @@ final class AppState: ObservableObject {
             async let b = cl.rawData(action: kind.itemsAction)
             let catsData = try await a
             let itemsData = try await b
-            let dir = catalogDir
+            try Task.checkCancellation()
+            guard account == acc else { throw CancellationError() }
             // Decodifica e salvataggio fuori dal main thread: le liste VOD possono pesare decine di MB.
             let r = try await Task.detached(priority: .userInitiated) { () throws -> (cats: [C], items: [I]) in
                 let cats: [C], items: [I]
@@ -233,12 +288,15 @@ final class AppState: ObservableObject {
                 }
                 return (cats, items)
             }.value
+            guard account == acc else { throw CancellationError() }
             catalogUpdated[kind] = Date()
             refreshedThisLaunch.insert(kind)
             refreshFailed.remove(kind)
             return r
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
-            refreshFailed.insert(kind)
+            if account == acc { refreshFailed.insert(kind) }
             throw error
         }
     }
@@ -281,6 +339,10 @@ final class AppState: ObservableObject {
     private func resetCaches() {
         liveCache = nil; vodCache = nil; seriesCache = nil
         refreshedThisLaunch = []; refreshFailed = []
+        // Download di liste ancora in corso per l'account precedente: annullali.
+        inflight.values.forEach { $0.cancel() }
+        inflight = [:]
+        refreshing = []
     }
 
     // MARK: - preferiti
@@ -296,9 +358,201 @@ final class AppState: ObservableObject {
     // MARK: - ripresa visione (secondi)
 
     func resumePosition(_ id: String) -> Double { resume[id] ?? 0 }
-    func setResume(_ id: String, seconds: Double) {
+
+    /// Chiamata a ogni avanzamento del player: aggiorna in memoria, salva su disco
+    /// al massimo ogni pochi secondi (niente ridisegni durante la visione).
+    func setResume(_ id: String, seconds: Double, duration: Double = 0) {
         if seconds < 5 { resume[id] = nil } else { resume[id] = seconds }
+        if var m = resumeMeta[id] {
+            m.seconds = seconds
+            if duration > 0 { m.duration = duration }
+            m.updatedAt = Date()
+            resumeMeta[id] = m
+        }
+        scheduleResumeSave()
+    }
+
+    /// Prima di aprire il player per un film/episodio: titolo e locandina per la fila.
+    func noteWatching(_ id: String, title: String, poster: String?, kind: String, ext: String?) {
+        var m = resumeMeta[id] ?? ResumeMeta(title: title, poster: poster, kind: kind, ext: ext)
+        m.title = title
+        if let poster, !poster.isEmpty { m.poster = poster }
+        m.kind = kind
+        if let ext, !ext.isEmpty { m.ext = ext }
+        m.seconds = resume[id] ?? 0
+        m.updatedAt = Date()
+        resumeMeta[id] = m
+        scheduleResumeSave()
+    }
+
+    /// Chiamata alla chiusura del player: salva e aggiorna le schede.
+    func commitResume() {
+        resumeSaveTask?.cancel(); resumeSaveTask = nil
+        persistResume()
+        objectWillChange.send()
+    }
+
+    func forgetResume(_ id: String) {
+        resume[id] = nil; resumeMeta[id] = nil
+        commitResume()
+    }
+
+    /// Film/episodi iniziati e non finiti, dal più recente.
+    func continueWatching(kind: String) -> [(key: String, meta: ResumeMeta)] {
+        resumeMeta
+            .filter { k, m in
+                m.kind == kind && (resume[k] ?? 0) >= 30 &&
+                (m.duration <= 0 || m.seconds < m.duration * 0.95)
+            }
+            .sorted { $0.value.updatedAt > $1.value.updatedAt }
+            .prefix(15)
+            .map { (key: $0.key, meta: $0.value) }
+    }
+
+    private func scheduleResumeSave() {
+        guard resumeSaveTask == nil else { return }
+        resumeSaveTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            guard let self, !Task.isCancelled else { return }
+            self.persistResume()
+            self.resumeSaveTask = nil
+        }
+    }
+
+    private func persistResume() {
         defaults.set(resume, forKey: "resume")
+        // Tiene solo le ultime 60 voci.
+        if resumeMeta.count > 60 {
+            let keep = resumeMeta.sorted { $0.value.updatedAt > $1.value.updatedAt }.prefix(60)
+            resumeMeta = Dictionary(uniqueKeysWithValues: keep.map { ($0.key, $0.value) })
+        }
+        if let d = try? JSONEncoder().encode(resumeMeta) { defaults.set(d, forKey: "resumeMeta") }
+    }
+
+    // MARK: - guida TV (XMLTV)
+
+    /// Scarica e indicizza la guida (una volta ogni 6 ore; prima prova la copia salvata).
+    func ensureEPG(force: Bool = false) {
+        guard epgTask == nil, let cl = client, let xml = cl.xmltvURL, let dir = catalogDir else { return }
+        if !force, !epg.isEmpty, Date().timeIntervalSince(epg.builtAt) < 6 * 3600 { return }
+        let ids = Set((liveCache?.items ?? []).compactMap { $0.epgChannelId?.lowercased() }.filter { !$0.isEmpty })
+        guard !ids.isEmpty else { return }
+        epgLoading = true
+        let file = dir.appendingPathComponent("epg.json")
+        let token = UUID()
+        epgToken = token
+        epgTask = Task { [weak self] in
+            defer {
+                // solo se nel frattempo non è partito un altro download (cambio account)
+                if self?.epgToken == token { self?.epgLoading = false; self?.epgTask = nil }
+            }
+            if !force, self?.epg.isEmpty == true {
+                let cached = await Task.detached(priority: .utility) { () -> EPGIndex? in
+                    guard let d = try? Data(contentsOf: file) else { return nil }
+                    return try? JSONDecoder().decode(EPGIndex.self, from: d)
+                }.value
+                if let cached, !cached.isEmpty, !Task.isCancelled {
+                    self?.epg = cached
+                    if Date().timeIntervalSince(cached.builtAt) < 6 * 3600 { return }
+                }
+            }
+            let tz = await cl.serverTimeZone
+            do {
+                let (tmp, resp) = try await URLSession.shared.download(from: xml)
+                if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                    try? FileManager.default.removeItem(at: tmp)
+                    return
+                }
+                let raw = dir.appendingPathComponent("epg_raw.xml")
+                let fm = FileManager.default
+                try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                try? fm.removeItem(at: raw)
+                try fm.moveItem(at: tmp, to: raw)
+                let now = Date()
+                let idx = await Task.detached(priority: .utility) { () -> EPGIndex in
+                    let i = XMLTVParser.parse(fileURL: raw, channelIds: ids,
+                                              from: now.addingTimeInterval(-6 * 3600),
+                                              to: now.addingTimeInterval(48 * 3600),
+                                              serverTimeZone: tz)
+                    try? FileManager.default.removeItem(at: raw)
+                    if !i.isEmpty, let d = try? JSONEncoder().encode(i) {
+                        try? d.write(to: file, options: .atomic)
+                    }
+                    return i
+                }.value
+                if !idx.isEmpty, !Task.isCancelled, self?.epgToken == token { self?.epg = idx }
+            } catch {
+                // senza guida l'app funziona lo stesso
+            }
+        }
+    }
+
+    // MARK: - controllo genitori
+
+    private static let adultWords = ["xxx", "adult", "adulti", "18+", "+18", "porn", "porno", "sex",
+                                     "erotic", "erotico", "eroti", "hustler", "playboy", "brazzers",
+                                     "for adults", "hot club", "privé", "prive"]
+
+    func isAdultCategory(_ c: XtreamCategory) -> Bool {
+        let n = c.name.lowercased()
+        return Self.adultWords.contains { n.contains($0) }
+    }
+
+    /// Id delle categorie da nascondere adesso (vuoto se il blocco è spento o sbloccato).
+    func hiddenCategoryIDs(_ cats: [XtreamCategory]) -> Set<String> {
+        guard parentalEnabled && !adultUnlocked else { return [] }
+        return Set(cats.filter(isAdultCategory).map(\.id))
+    }
+
+    func enableParental(pin: String) {
+        pinHash = Self.hash(pin)
+        defaults.set(pinHash, forKey: "parentalPIN")
+        parentalEnabled = true; adultUnlocked = false
+        defaults.set(true, forKey: "parentalEnabled")
+    }
+
+    func disableParental(pin: String) -> Bool {
+        guard Self.hash(pin) == pinHash else { return false }
+        parentalEnabled = false; adultUnlocked = false
+        defaults.set(false, forKey: "parentalEnabled")
+        return true
+    }
+
+    func unlockAdult(pin: String) -> Bool {
+        guard Self.hash(pin) == pinHash else { return false }
+        adultUnlocked = true
+        return true
+    }
+
+    func lockAdult() { adultUnlocked = false }
+
+    private static func hash(_ pin: String) -> String {
+        SHA256.hash(data: Data(("tecno-pin|" + pin).utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    // MARK: - più account
+
+    func switchAccount(_ acc: XtreamAccount) async {
+        await login(server: acc.server, username: acc.username, password: acc.password)
+    }
+
+    func removeAccount(_ acc: XtreamAccount) {
+        savedAccounts.removeAll { $0.server == acc.server && $0.username == acc.username }
+        persistAccounts()
+        let raw = Data("\(acc.server.lowercased())|\(acc.username)".utf8)
+        let key = SHA256.hash(data: raw).map { String(format: "%02x", $0) }.joined().prefix(16)
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        try? FileManager.default.removeItem(at: caches.appendingPathComponent("Catalog/\(key)", isDirectory: true))
+    }
+
+    private func rememberAccount(_ acc: XtreamAccount) {
+        savedAccounts.removeAll { $0.server == acc.server && $0.username == acc.username }
+        savedAccounts.insert(acc, at: 0)
+        persistAccounts()
+    }
+
+    private func persistAccounts() {
+        if let d = try? JSONEncoder().encode(savedAccounts) { Keychain.save(d, key: "xtream.accounts") }
     }
 
     // MARK: - persistenza
@@ -309,6 +563,13 @@ final class AppState: ObservableObject {
         }
         favorites = Set(defaults.stringArray(forKey: "favorites") ?? [])
         resume = (defaults.dictionary(forKey: "resume") as? [String: Double]) ?? [:]
+        if let d = defaults.data(forKey: "resumeMeta"),
+           let m = try? JSONDecoder().decode([String: ResumeMeta].self, from: d) { resumeMeta = m }
+        parentalEnabled = defaults.bool(forKey: "parentalEnabled")
+        pinHash = defaults.string(forKey: "parentalPIN")
+        if parentalEnabled && pinHash == nil { parentalEnabled = false }
+        if let d = Keychain.load(key: "xtream.accounts"),
+           let list = try? JSONDecoder().decode([XtreamAccount].self, from: d) { savedAccounts = list }
         if let f = defaults.string(forKey: "liveFormat"), let fmt = XtreamStreamFormat(rawValue: f) {
             preferredFormat = fmt
         }

@@ -13,11 +13,24 @@ struct SeriesView: View {
 
     private let colsGrid = [GridItem(.adaptive(minimum: 110), spacing: 12)]
 
+    @AppStorage("sortSeries") private var sort = 0
+
+    private var hidden: Set<String> { app.hiddenCategoryIDs(cats) }
+    private var visibleCats: [XtreamCategory] { cats.filter { !hidden.contains($0.id) } }
+
     private var filtered: [XtreamSeries] {
-        items.filter { s in
+        let h = hidden
+        let list = items.filter { s in
+            !h.contains(s.categoryId ?? "") &&
             (selectedCat == nil || s.categoryId == selectedCat) &&
             (!onlyFav || app.isFavorite("series", s.seriesId)) &&
             (search.isEmpty || s.name.localizedCaseInsensitiveContains(search))
+        }
+        switch sort {
+        case 1: return CatalogSort.byName(list) { $0.name }
+        case 2: return CatalogSort.byRecent(list) { $0.seriesId }
+        case 3: return CatalogSort.byRating(list) { $0.rating }
+        default: return list
         }
     }
 
@@ -30,11 +43,14 @@ struct SeriesView: View {
                 case .loaded:
                     VStack(spacing: 0) {
                         HStack {
-                            CategoryChips(categories: cats, selected: $selectedCat)
+                            CategoryChips(categories: visibleCats, selected: $selectedCat)
                             FavFilterButton(on: $onlyFav)
                         }
                         CatalogStatusLine(kind: .series, count: filtered.count, noun: "serie")
                         ScrollView {
+                            if selectedCat == nil && search.isEmpty && !onlyFav {
+                                ContinueWatchingRail(kind: "ep")
+                            }
                             LazyVGrid(columns: colsGrid, spacing: 14) {
                                 ForEach(filtered) { s in
                                     NavigationLink { SeriesDetailView(series: s) } label: {
@@ -53,13 +69,19 @@ struct SeriesView: View {
             .navigationTitle("Serie")
             .searchable(text: $search, prompt: "Cerca una serie")
             .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
+                ToolbarItemGroup(placement: .navigationBarTrailing) {
+                    SortMenu(selection: $sort, options: ["Predefinito", "Nome (A-Z)", "Aggiunti di recente", "Voto"])
                     RefreshButton(kind: .series) { await load(force: true) }
                 }
             }
             .settingsToolbar()
         }
         .task { if case .idle = state { await load() } }
+        // "Aggiorna adesso" dalle Impostazioni o da un'altra scheda: mostra la lista nuova.
+        .onChange(of: app.catalogUpdated[.series]) { _ in
+            if case .loaded = state { Task { await load() } }
+        }
+        .onChange(of: hidden) { h in if let c = selectedCat, h.contains(c) { selectedCat = nil } }
     }
 
     /// Prima la copia salvata (subito), poi, se è vecchia, l'aggiornamento dal server.
@@ -147,6 +169,8 @@ struct SeriesDetailView: View {
     private func play(_ ep: XtreamEpisode) {
         playTitle = ep.title ?? series.name
         playKey = "ep:\(ep.id)"
+        app.noteWatching("ep:\(ep.id)", title: "\(series.name) · \(playTitle)", poster: series.cover,
+                         kind: "ep", ext: ep.containerExtension)
         // Se l'episodio è stato scaricato, riproduci il FILE LOCALE.
         if let local = downloads.localURL(for: "ep:\(ep.id)") { playURL = local; return }
         guard let url = app.client?.playbackURL(episode: ep) else { return }

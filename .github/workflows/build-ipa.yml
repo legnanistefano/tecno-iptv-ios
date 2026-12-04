@@ -1,0 +1,59 @@
+name: Build IPA (unsigned)
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Mostra Xcode in uso
+        run: xcodebuild -version
+
+      - name: Installa XcodeGen
+        run: brew install xcodegen
+
+      - name: Genera il progetto
+        run: xcodegen generate
+
+      - name: Build archivio (senza firma)
+        run: |
+          set -eo pipefail
+          xcodebuild \
+            -project IPTVRemote.xcodeproj \
+            -scheme IPTVRemote \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -archivePath build/IPTVRemote.xcarchive \
+            archive \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM=""
+
+      - name: Crea il .ipa (non firmato)
+        run: |
+          set -e
+          APP_PATH="build/IPTVRemote.xcarchive/Products/Applications/IPTVRemote.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "App non trovata in $APP_PATH"; ls -R build/IPTVRemote.xcarchive/Products || true; exit 1
+          fi
+          rm -rf build/Payload build/*.ipa
+          mkdir -p build/Payload
+          cp -R "$APP_PATH" build/Payload/
+          (cd build && zip -qr Tecno-unsigned.ipa Payload)
+          ls -lh build/*.ipa
+
+      - name: Carica l'artifact IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: Tecno-unsigned-ipa
+          path: build/Tecno-unsigned.ipa
+          if-no-files-found: error

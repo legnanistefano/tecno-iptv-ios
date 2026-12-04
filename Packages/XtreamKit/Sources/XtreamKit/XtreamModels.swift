@@ -201,46 +201,183 @@ public struct XtreamSeries: Decodable, Identifiable, Sendable {
     }
 }
 
-// MARK: - Dettaglio film (get_vod_info)
+// MARK: - Scheda informativa comune (oggetto "info" di get_vod_info / get_series_info)
 
-public struct XtreamVODInfo: Decodable {
+/// Metadati "da locandina" di un film o di una serie: trama, cast, regia, genere,
+/// anno, durata, voto, paese, trailer YouTube, immagini di sfondo.
+///
+/// Tutti i campi sono opzionali e letti in modo tollerante: i pannelli usano nomi
+/// diversi per la stessa cosa (`releasedate`/`releaseDate`/`release_date`,
+/// `cast`/`actors`, `plot`/`description`) e `backdrop_path` può essere un array
+/// di URL oppure una stringa singola.
+public struct XtreamMediaDetails: Decodable, Sendable {
+    public let name: String?
     public let plot: String?
     public let cast: String?
     public let director: String?
     public let genre: String?
     public let releaseDate: String?
-    public let rating: String?
+    /// Anno a 4 cifre ("2023"), dalla data di uscita o dal campo `year`.
+    public let year: String?
+    /// Durata in secondi (film: `duration_secs` o `duration` "01:52:00";
+    /// serie: `episode_run_time` in minuti, cioè la durata di un episodio).
     public let durationSecs: Int?
-    public let cover: String?
+    /// Voto su 10 (da `rating`, altrimenti `rating_5based` × 2). `nil` se assente o 0.
+    public let rating: Double?
+    /// Voto così come arriva dal server (testo), per compatibilità.
+    public let ratingText: String?
+    public let country: String?
+    /// Valore grezzo di `youtube_trailer`: un ID video oppure un URL completo.
     public let trailer: String?
+    /// Immagini di sfondo orizzontali (URL completi), nell'ordine del server.
+    public let backdrops: [String]
+    public let tmdbId: String?
+    /// Locandina grande (`cover_big`, `movie_image` o `cover`).
+    public let cover: String?
+
+    /// URL del trailer da aprire (app YouTube o Safari). Accetta sia l'ID sia un URL completo.
+    public var trailerURL: URL? {
+        guard let t = trailer?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty else { return nil }
+        let lower = t.lowercased()
+        if lower.hasPrefix("http://") || lower.hasPrefix("https://") { return URL(string: t) }
+        if lower.hasPrefix("www.") || lower.hasPrefix("youtube.com") || lower.hasPrefix("m.youtube.com")
+            || lower.hasPrefix("youtu.be") {
+            return URL(string: "https://" + t)
+        }
+        let id = t.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? t
+        return URL(string: "https://www.youtube.com/watch?v=" + id)
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: Key.self)
+        name = Self.text(c, .name, .oName)
+        plot = Self.text(c, .plot, .description)
+        cast = Self.text(c, .cast, .actors)
+        director = Self.text(c, .director)
+        genre = Self.text(c, .genre)
+        let release = Self.text(c, .releasedate, .releaseDate, .releaseDateSnake, .airDate)
+        releaseDate = release
+        year = Self.yearIn(release) ?? Self.yearIn(Self.text(c, .year))
+        country = Self.text(c, .country)
+        trailer = Self.text(c, .youtubeTrailer, .trailer)
+        tmdbId = Self.text(c, .tmdbId, .tmdb)
+        cover = Self.text(c, .coverBig, .movieImage, .cover)
+
+        // Durata: secondi espliciti, poi "hh:mm:ss", poi minuti per episodio.
+        var secs: Int?
+        if let s = c.flexInt(.durationSecs), s > 0 { secs = s }
+        if secs == nil, let d = Self.text(c, .duration) { secs = Self.parseClock(d) }
+        if secs == nil, let m = Self.leadingNumber(Self.text(c, .episodeRunTime)), m > 0 { secs = Int(m * 60) }
+        durationSecs = secs
+
+        // Voto: su 10, oppure su 5 raddoppiato. Alcuni pannelli lo danno su 100.
+        let raw = Self.text(c, .rating)
+        ratingText = raw
+        var r = Self.leadingNumber(raw)
+        if let v = r, v > 10, v <= 100 { r = v / 10 }
+        if r == nil || r == 0 || (r ?? 0) > 10 {
+            if let v5 = Self.leadingNumber(Self.text(c, .rating5)), v5 > 0, v5 <= 5 { r = v5 * 2 } else { r = nil }
+        }
+        rating = r
+
+        // backdrop_path: array di stringhe (anche con null) oppure stringa singola.
+        var list: [String] = []
+        if let arr = try? c.decodeIfPresent([String?].self, forKey: .backdropPath) {
+            list = arr.compactMap { $0 }
+        } else if let one = c.flexString(.backdropPath) {
+            list = [one]
+        }
+        backdrops = list.compactMap(Self.imageURL)
+    }
+
+    enum Key: String, CodingKey {
+        case name, plot, description, cast, actors, director, genre, year, country
+        case duration, rating, trailer, tmdb, cover
+        case oName = "o_name"
+        case releasedate, releaseDate
+        case releaseDateSnake = "release_date"
+        case airDate = "air_date"
+        case durationSecs = "duration_secs"
+        case episodeRunTime = "episode_run_time"
+        case rating5 = "rating_5based"
+        case youtubeTrailer = "youtube_trailer"
+        case backdropPath = "backdrop_path"
+        case tmdbId = "tmdb_id"
+        case coverBig = "cover_big"
+        case movieImage = "movie_image"
+    }
+
+    /// Primo campo testuale non vuoto tra le chiavi indicate.
+    private static func text(_ c: KeyedDecodingContainer<Key>, _ keys: Key...) -> String? {
+        for k in keys {
+            if let s = c.flexString(k)?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
+                return s
+            }
+        }
+        return nil
+    }
+
+    /// Anno 19xx/20xx contenuto nel testo ("2023-05-12", "12/05/2023", "2023").
+    private static func yearIn(_ s: String?) -> String? {
+        guard let s = s, let r = s.range(of: "(19|20)[0-9]{2}", options: .regularExpression) else { return nil }
+        return String(s[r])
+    }
+
+    /// Primo numero nel testo ("7.4", "7,4/10", "45 min") → Double.
+    private static func leadingNumber(_ s: String?) -> Double? {
+        guard let s = s?.replacingOccurrences(of: ",", with: "."),
+              let r = s.range(of: "[0-9]+(\\.[0-9]+)?", options: .regularExpression) else { return nil }
+        return Double(s[r])
+    }
+
+    /// "01:52:00" / "52:10" → secondi. `nil` se il formato non è a orologio o vale 0.
+    private static func parseClock(_ s: String) -> Int? {
+        let parts = s.split(separator: ":").map { Int($0.trimmingCharacters(in: .whitespaces)) }
+        guard parts.count >= 2, parts.count <= 3, !parts.contains(where: { $0 == nil }) else { return nil }
+        let n = parts.compactMap { $0 }
+        let total = n.count == 3 ? n[0] * 3600 + n[1] * 60 + n[2] : n[0] * 60 + n[1]
+        return total > 0 ? total : nil
+    }
+
+    /// URL immagine completo: i percorsi TMDB relativi ("/abc.jpg") diventano assoluti.
+    private static func imageURL(_ s: String) -> String? {
+        let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.isEmpty || t.lowercased() == "null" { return nil }
+        if t.hasPrefix("//") { return "https:" + t }
+        if t.hasPrefix("/") { return "https://image.tmdb.org/t/p/w1280" + t }
+        return t
+    }
+}
+
+// MARK: - Dettaglio film (get_vod_info)
+
+public struct XtreamVODInfo: Decodable {
+    /// Scheda completa (`nil` se il server non manda l'oggetto "info", es. `"info": []`).
+    public let details: XtreamMediaDetails?
     public let containerExtension: String?   // da movie_data (più affidabile della lista)
     public let streamId: String?
 
+    // Scorciatoie compatibili con l'uso precedente.
+    public var plot: String? { details?.plot }
+    public var cast: String? { details?.cast }
+    public var director: String? { details?.director }
+    public var genre: String? { details?.genre }
+    public var releaseDate: String? { details?.releaseDate }
+    public var rating: String? { details?.ratingText }
+    public var durationSecs: Int? { details?.durationSecs }
+    public var cover: String? { details?.cover }
+    public var trailer: String? { details?.trailer }
+    public var backdrops: [String] { details?.backdrops ?? [] }
+
     public init(from decoder: Decoder) throws {
         let root = try decoder.container(keyedBy: Root.self)
-        let info = try? root.nestedContainer(keyedBy: Info.self, forKey: .info)
+        details = try? root.decodeIfPresent(XtreamMediaDetails.self, forKey: .info)
         let movie = try? root.nestedContainer(keyedBy: Movie.self, forKey: .movieData)
-        plot = info?.flexString(.plot) ?? info?.flexString(.description)
-        cast = info?.flexString(.cast) ?? info?.flexString(.actors)
-        director = info?.flexString(.director)
-        genre = info?.flexString(.genre)
-        releaseDate = info?.flexString(.releasedate) ?? info?.flexString(.releaseDate)
-        rating = info?.flexString(.rating)
-        durationSecs = info?.flexInt(.durationSecs)
-        cover = info?.flexString(.coverBig) ?? info?.flexString(.movieImage)
-        trailer = info?.flexString(.youtubeTrailer)
-        containerExtension = movie?.flexString(.containerExtension)
+        let ext = movie?.flexString(.containerExtension)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        containerExtension = (ext?.isEmpty ?? true) ? nil : ext
         streamId = movie?.flexString(.streamId)
     }
     enum Root: String, CodingKey { case info; case movieData = "movie_data" }
-    enum Info: String, CodingKey {
-        case plot, description, cast, actors, director, genre, rating
-        case releasedate, releaseDate
-        case durationSecs = "duration_secs"
-        case coverBig = "cover_big"
-        case movieImage = "movie_image"
-        case youtubeTrailer = "youtube_trailer"
-    }
     enum Movie: String, CodingKey {
         case streamId = "stream_id"
         case containerExtension = "container_extension"
@@ -251,6 +388,8 @@ public struct XtreamVODInfo: Decodable {
 
 public struct XtreamSeriesInfo: Decodable {
     public let episodesBySeason: [Int: [XtreamEpisode]]
+    /// Scheda della serie (trama, cast, sfondi, trailer...). `nil` se assente.
+    public let details: XtreamMediaDetails?
 
     /// Tutti gli episodi ordinati per stagione poi per numero.
     public var allEpisodes: [XtreamEpisode] {
@@ -267,8 +406,9 @@ public struct XtreamSeriesInfo: Decodable {
             for (k, v) in eps { map[Int(k) ?? 0] = v }
         }
         episodesBySeason = map
+        details = try? c.decodeIfPresent(XtreamMediaDetails.self, forKey: .info)
     }
-    enum Key: String, CodingKey { case episodes }
+    enum Key: String, CodingKey { case episodes, info }
 }
 
 public struct XtreamEpisode: Decodable, Identifiable {

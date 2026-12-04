@@ -109,6 +109,8 @@ public struct XtreamLiveStream: Decodable, Identifiable, Sendable {
     public let tvArchive: Bool           // true = ha catchup
     public let tvArchiveDuration: Int    // giorni di catchup disponibili
     public let directSource: String?
+    /// Link diretto delle voci delle liste M3U (chiave "m3u_url", mai inviata dai server Xtream).
+    public let m3uURL: String?
 
     public var id: String { streamId }
 
@@ -123,6 +125,7 @@ public struct XtreamLiveStream: Decodable, Identifiable, Sendable {
         tvArchive = c.flexBool(.tvArchive)
         tvArchiveDuration = c.flexInt(.tvArchiveDuration) ?? 0
         directSource = c.flexString(.directSource)
+        m3uURL = c.flexString(.m3uURL)
     }
     enum Key: String, CodingKey {
         case name
@@ -134,6 +137,7 @@ public struct XtreamLiveStream: Decodable, Identifiable, Sendable {
         case tvArchive = "tv_archive"
         case tvArchiveDuration = "tv_archive_duration"
         case directSource = "direct_source"
+        case m3uURL = "m3u_url"
     }
 }
 
@@ -148,6 +152,8 @@ public struct XtreamVODStream: Decodable, Identifiable, Sendable {
     public let rating: String?
     public let number: Int?
     public let directSource: String?
+    /// Link diretto delle voci delle liste M3U (chiave "m3u_url", mai inviata dai server Xtream).
+    public let m3uURL: String?
 
     public var id: String { streamId }
 
@@ -161,6 +167,7 @@ public struct XtreamVODStream: Decodable, Identifiable, Sendable {
         rating = c.flexString(.rating)
         number = c.flexInt(.number)
         directSource = c.flexString(.directSource)
+        m3uURL = c.flexString(.m3uURL)
     }
     enum Key: String, CodingKey {
         case name, rating
@@ -170,6 +177,7 @@ public struct XtreamVODStream: Decodable, Identifiable, Sendable {
         case containerExtension = "container_extension"
         case number = "num"
         case directSource = "direct_source"
+        case m3uURL = "m3u_url"
     }
 }
 

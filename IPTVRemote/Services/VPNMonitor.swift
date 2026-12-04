@@ -277,7 +277,9 @@ struct VPNGateView: View {
         .environment(\.colorScheme, .dark)
         .foregroundStyle(.white)
         .onReceive(monitor.$isActive.removeDuplicates()) { active in
-            if active { finish() }
+            // Il valore pubblicato può essere vecchio (arriva subito all'iscrizione):
+            // continua solo se un rilevamento fresco conferma che la VPN è attiva.
+            if active && VPNMonitor.detect() { finish() }
         }
         // Mentre la schermata è visibile ricontrolla ogni 2 secondi.
         .task {
@@ -285,6 +287,9 @@ struct VPNGateView: View {
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
                 if Task.isCancelled { break }
                 monitor.refresh()
+                // refresh() ha appena aggiornato isActive con un rilevamento fresco:
+                // copre il caso in cui era già true e quindi non ha pubblicato nulla.
+                if monitor.isActive { finish() }
             }
         }
     }

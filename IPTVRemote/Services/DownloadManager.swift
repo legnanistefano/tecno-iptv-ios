@@ -415,6 +415,8 @@ extension DownloadManager: URLSessionDownloadDelegate {
         }
         let dest = DownloadPaths.filesDir.appendingPathComponent(name)
         let fm = FileManager.default
+        // La cartella può essere stata cancellata dall'utente nell'app File: ricreala.
+        try? fm.createDirectory(at: DownloadPaths.filesDir, withIntermediateDirectories: true)
         do {
             if fm.fileExists(atPath: dest.path) { try fm.removeItem(at: dest) }
             try fm.moveItem(at: location, to: dest)

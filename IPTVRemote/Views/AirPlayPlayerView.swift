@@ -89,7 +89,8 @@ struct AirPlayPlayerView: View {
         case "m3u8", "mp4", "m4v", "mov":
             return url
         case "ts":
-            return url.deletingPathExtension().appendingPathExtension("m3u8")
+            // Registrazioni (file .ts locali): non esiste una versione .m3u8 da trasmettere.
+            return url.isFileURL ? nil : url.deletingPathExtension().appendingPathExtension("m3u8")
         default:
             return nil   // mkv / avi / flussi grezzi: AVPlayer non li apre
         }

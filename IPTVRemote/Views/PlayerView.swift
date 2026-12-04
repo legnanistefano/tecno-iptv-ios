@@ -139,6 +139,8 @@ struct PlayerView: View {
                         // nei film dal punto raggiunto (o da prima, se AirPlay non è partito).
                         if live, index < channels.count, let u = app.client?.playbackURL(live: channels[index]) {
                             vlc.switchTo(url: u, live: true)
+                            UserDefaults.standard.set(channels[index].streamId, forKey: "lastLiveChannel")
+                            commitChannel(index)
                         } else {
                             vlc.retryNow(at: live ? nil : (secs > 5 ? secs : a.start))
                         }
@@ -734,7 +736,12 @@ struct PlayerView: View {
             app.commitResume()
             currentEnded = true
         }
-        if hasNextEpisode { startNextCountdown() }
+        if hasNextEpisode {
+            // Schermo bloccato / background: niente conto alla rovescia (l'app verrebbe sospesa
+            // appena l'audio si ferma), si passa subito all'episodio successivo.
+            if UIApplication.shared.applicationState == .active { startNextCountdown() }
+            else { playNextEpisode() }
+        }
     }
 
     private func startNextCountdown() {
@@ -759,7 +766,7 @@ struct PlayerView: View {
 
     /// Passa all'episodio successivo della coda (fine puntata, "Guarda ora" o pulsante).
     private func playNextEpisode(skipVPN: Bool = false) {
-        guard hasNextEpisode else { return }
+        guard hasNextEpisode, !vpnGate else { return }
         cancelNextEpisode()
         // Controllo VPN anche qui: l'episodio successivo può essere in streaming
         // anche se quello attuale era un file scaricato (o la VPN si è spenta nel frattempo).
@@ -787,6 +794,7 @@ struct PlayerView: View {
         setResumeKey(next.resumeKey)
         currentEnded = false
         let start = app.resumePosition(next.resumeKey)
+        VLCController.activateAudioSession()   // a schermo bloccato la sessione può essere stata disattivata a fine puntata
         vlc.switchTo(url: next.url, live: false, startSeconds: start)
         registerRemote()       // aggiorna "successivo" sulla schermata di blocco
         showToast(next.title)

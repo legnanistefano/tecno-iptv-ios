@@ -142,6 +142,7 @@ final class VLCController: NSObject, ObservableObject {
         sourceURL = url
         isLive = live
         startMs = Int32(max(0, startSeconds) * 1000)
+        lastSeconds = live ? 0 : max(0, startSeconds)
         didResume = false
         userStopped = false
         retryCount = 0
@@ -264,6 +265,7 @@ final class VLCController: NSObject, ObservableObject {
             self.player.stop()
             self.startMs = resumeMs
             self.didResume = (resumeMs == 0)
+            self.savedVideoTrack = nil
             self.player.media = self.makeMedia(url: url, live: self.isLive)
             self.player.play()
         }

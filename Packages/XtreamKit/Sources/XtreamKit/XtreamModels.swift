@@ -314,6 +314,12 @@ public struct XtreamEPGEntry: Decodable, Identifiable {
     public let stop: Date
     public let nowPlaying: Bool
 
+    /// Voce costruita dall'app (es. guida XMLTV delle liste M3U).
+    public init(title: String, description: String, start: Date, stop: Date, nowPlaying: Bool = false) {
+        self.title = title; self.description = description
+        self.start = start; self.stop = stop; self.nowPlaying = nowPlaying
+    }
+
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Key.self)
         title = xtreamDecodeBase64(c.flexString(.title))

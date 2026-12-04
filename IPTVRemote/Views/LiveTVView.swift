@@ -252,6 +252,10 @@ struct ChannelSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Chiudi") { dismiss() } } }
             .task { await loadEPG() }
+            // Liste M3U: la guida della playlist può arrivare dopo l'apertura della scheda.
+            .onChange(of: app.epg.builtAt) { _ in
+                if app.isM3U { epg = m3uEntries() }
+            }
             .fullScreenCover(item: $playURL) { url in
                 PlayerView(url: url, title: playTitle, live: !playingCatchup)
             }
@@ -287,10 +291,22 @@ struct ChannelSheet: View {
         loading = true
         defer { loading = false }
         guard let c = app.client else { return }
+        if c.isM3U {
+            app.ensureEPG()          // scarica/legge la guida della playlist se manca
+            epg = m3uEntries()
+            return
+        }
         if let table = try? await c.epgTable(streamId: channel.streamId), !table.isEmpty {
             epg = table
         } else {
             epg = (try? await c.shortEPG(streamId: channel.streamId, limit: 20)) ?? []
+        }
+    }
+
+    /// Liste M3U: la guida è quella della url-tvg della playlist, già indicizzata in app.epg.
+    private func m3uEntries() -> [XtreamEPGEntry] {
+        app.epg.programs(for: channel.epgChannelId).map {
+            XtreamEPGEntry(title: $0.title, description: $0.desc, start: $0.start, stop: $0.stop, nowPlaying: false)
         }
     }
 }

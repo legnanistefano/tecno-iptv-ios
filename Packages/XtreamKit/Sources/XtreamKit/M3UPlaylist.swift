@@ -58,8 +58,8 @@ public enum M3UParser {
 
     /// Legge la playlist. Tollerante: BOM, CRLF/CR, attributi mancanti o con apici,
     /// #EXTGRP, righe sconosciute (#EXTVLCOPT, #KODIPROP…) ignorate, link con
-    /// "|User-Agent=…" in coda. Le righe senza "://" (es. una pagina HTML d'errore)
-    /// non diventano voci.
+    /// "|User-Agent=…" in coda. Diventano voci solo le righe che iniziano con uno schema
+    /// (http://, rtmp://…): le righe di una pagina HTML d'errore vengono scartate.
     public static func parse(_ data: Data) -> M3UPlaylist {
         var b = Builder()
         data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
@@ -116,7 +116,11 @@ public enum M3UParser {
             var url = M3UParser.string(l)
             if let bar = url.firstIndex(of: "|") { url = String(url[..<bar]) }   // header in stile Kodi
             url = url.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: " ", with: "%20")
-            guard url.contains("://") else { pending = nil; return }
+            // Solo link veri: prima di "://" ci deve essere uno schema (http, https, rtmp, udp…),
+            // così le righe di una pagina HTML (<a href="https://…">, DOCTYPE…) non diventano voci.
+            guard let sep = url.range(of: "://"), let first = url.first, first.isASCII, first.isLetter,
+                  url[..<sep.lowerBound].allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "+.-".contains($0)) })
+            else { pending = nil; return }
 
             let a = pending ?? [:]
             pending = nil

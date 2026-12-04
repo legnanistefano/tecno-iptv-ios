@@ -46,16 +46,20 @@ struct AccountsView: View {
     }
 }
 
+extension XtreamAccount {
+    /// Server da mostrare: per le liste M3U solo "Lista M3U · host" (il link completo può contenere utente e password).
+    var serverLabel: String {
+        guard isM3U else { return server }
+        let host = URL(string: playlistURL ?? "")?.host
+        return host.map { "Lista M3U · \($0)" } ?? "Lista M3U"
+    }
+}
+
 /// Riga di un account salvato: nome e server (Xtream) oppure "Lista M3U · host".
 struct AccountRowLabel: View {
     let account: XtreamAccount
 
-    private var subtitle: String {
-        guard account.isM3U else { return account.server }
-        // Il link completo può contenere utente e password: si mostra solo il server.
-        let host = URL(string: account.playlistURL ?? "")?.host
-        return host.map { "Lista M3U · \($0)" } ?? "Lista M3U"
-    }
+    private var subtitle: String { account.serverLabel }
 
     var body: some View {
         HStack(spacing: 10) {

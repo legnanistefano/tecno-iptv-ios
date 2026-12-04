@@ -15,7 +15,7 @@ struct SettingsView: View {
             Form {
                 Section("Account") {
                     row("Utente", app.account?.username ?? "—")
-                    row("Server", app.account?.server ?? "—")
+                    row("Server", app.account?.serverLabel ?? "—")
                     row("Stato", info?.status ?? "—")
                     row("Scadenza", Fmt.day(info?.expDate))
                     if let max = info?.maxConnections {

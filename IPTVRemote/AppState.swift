@@ -388,12 +388,14 @@ final class AppState: ObservableObject {
     private func diskLoad<C: Decodable & Sendable, I: Decodable & Sendable>(_ kind: CatalogKind) async -> (cats: [C], items: [I])? {
         guard let dir = catalogDir else { return nil }
         let acc = account
+        // Liste M3U: una lista vuota su disco (playlist con soli canali o soli film) è valida.
+        let allowEmpty = isM3U
         let r = await Task.detached(priority: .userInitiated) { () -> (cats: [C], items: [I])? in
             guard let cd = try? Data(contentsOf: dir.appendingPathComponent("\(kind.rawValue)_cats.json")),
                   let id = try? Data(contentsOf: dir.appendingPathComponent("\(kind.rawValue)_items.json")),
                   let cats = try? JSONDecoder().decode([C].self, from: cd),
                   let items = try? JSONDecoder().decode([I].self, from: id),
-                  !items.isEmpty
+                  allowEmpty || !items.isEmpty
             else { return nil }
             M3ULinkStore.shared.register(items)   // liste M3U: link per id
             return (cats, items)

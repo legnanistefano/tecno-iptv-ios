@@ -47,20 +47,27 @@ struct CategoryChips: View {
 }
 
 /// Miniatura/locandina con fallback.
+/// `contentMode`: usa `.fit` per i loghi dei canali (larghi: altrimenti la "R"
+/// di Rai viene tagliata), `.fill` per le locandine di film e serie.
 struct Poster: View {
     let url: String?
     var width: CGFloat = 54
     var height: CGFloat = 54
     var corner: CGFloat = 8
+    var contentMode: ContentMode = .fill
 
     var body: some View {
         AsyncImage(url: url.flatMap { URL(string: $0) }) { phase in
             switch phase {
-            case .success(let img): img.resizable().scaledToFill()
-            default: Color.secondary.opacity(0.15).overlay(Image(systemName: "tv").foregroundStyle(.secondary))
+            case .success(let img):
+                img.resizable().aspectRatio(contentMode: contentMode)
+            default:
+                Color.secondary.opacity(0.15)
+                    .overlay(Image(systemName: "tv").foregroundStyle(.secondary))
             }
         }
         .frame(width: width, height: height)
+        .background(Color.secondary.opacity(0.08))
         .clipShape(RoundedRectangle(cornerRadius: corner))
     }
 }

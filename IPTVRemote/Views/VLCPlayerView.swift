@@ -52,10 +52,10 @@ final class VLCController: NSObject, ObservableObject {
         player.position = Float(min(max(f, 0), 1))
     }
     func skip(_ seconds: Int32) {
-        let cur = player.time?.intValue ?? 0
+        let cur = player.time.intValue
         player.time = VLCTime(int: cur + seconds * 1000)
     }
-    var currentSeconds: Double { Double(player.time?.intValue ?? 0) / 1000.0 }
+    var currentSeconds: Double { Double(player.time.intValue) / 1000.0 }
 }
 
 extension VLCController: VLCMediaPlayerDelegate {
@@ -86,7 +86,7 @@ extension VLCController: VLCMediaPlayerDelegate {
             self.buffering = false
             self.playing = self.player.isPlaying
             self.position = Double(self.player.position)
-            self.elapsed = self.player.time?.stringValue ?? "0:00"
+            self.elapsed = self.player.time.stringValue ?? "0:00"
             self.remaining = self.player.remainingTime?.stringValue ?? ""
             self.seekable = self.player.isSeekable
             self.onTick?(self.currentSeconds)

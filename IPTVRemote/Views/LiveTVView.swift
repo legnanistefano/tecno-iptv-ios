@@ -49,7 +49,7 @@ struct LiveTVView: View {
 
     private func row(_ ch: XtreamLiveStream) -> some View {
         HStack(spacing: 12) {
-            Poster(url: ch.icon)
+            Poster(url: ch.icon, contentMode: .fit)
             Text(ch.name).lineLimit(2)
             Spacer()
             if app.isFavorite("live", ch.streamId) {

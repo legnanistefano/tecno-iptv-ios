@@ -72,6 +72,6 @@ final class PlayerRemote: ObservableObject {
     func playPause() { handlers?.playPause() }
     func next() { handlers?.next?() }
     func previous() { handlers?.previous?() }
-    func stop() { handlers?.stop?() }
+    func stop() { handlers?.stop() }
     func volume(_ direction: Int) { handlers?.volume?(direction) }
 }

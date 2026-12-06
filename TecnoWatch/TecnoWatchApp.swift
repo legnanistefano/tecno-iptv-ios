@@ -21,11 +21,12 @@ struct RootTabView: View {
     @EnvironmentObject var conn: WatchConnector
 
     var body: some View {
+        // Su watchOS il TabView è già a pagine sfogliabili con la corona: niente
+        // .tabViewStyle(.verticalPage) (disponibile solo da watchOS 10, qui si punta a 9.0).
         TabView {
             ChannelListView()
             NowPlayingView()
         }
-        .tabViewStyle(.verticalPage)
         // Avviso quando un comando non parte (iPhone non raggiungibile).
         .alert("iPhone non raggiungibile", isPresented: $conn.unreachableNotice) {
             Button("OK", role: .cancel) {}

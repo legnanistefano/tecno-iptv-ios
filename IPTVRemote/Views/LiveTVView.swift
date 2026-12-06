@@ -18,6 +18,8 @@ struct LiveTVView: View {
     /// Guida TV aperta sopra la lista: la sua scheda canale si chiude da sola
     /// a un promemoria, ma va lasciato il tempo all'animazione.
     @State private var guideOpen = false
+    /// Multischermo (2 o 4 canali insieme).
+    @State private var showMultiView = false
     @AppStorage("sortLive") private var sort = 0
 
     /// Categorie escluse: controllo genitori + nascoste a mano.
@@ -81,6 +83,11 @@ struct LiveTVView: View {
             .searchable(text: $search, prompt: "Cerca un canale")
             .toolbar {
                 ToolbarItemGroup(placement: .navigationBarTrailing) {
+                    Button { showMultiView = true } label: {
+                        Image(systemName: "rectangle.split.2x2")
+                    }
+                    .disabled(allVisible.isEmpty)
+                    .accessibilityLabel("Multischermo")
                     NavigationLink {
                         GuideView(channels: filtered) { ch in play(ch) }
                             .onAppear { guideOpen = true }
@@ -98,6 +105,10 @@ struct LiveTVView: View {
                 }
             }
             .settingsToolbar()
+            .fullScreenCover(isPresented: $showMultiView) {
+                MultiViewScreen(channels: allVisible, categoryChannels: filtered)
+                    .environmentObject(app)
+            }
         }
         .task { if case .idle = state { await load() } }
         // "Aggiorna adesso" dalle Impostazioni o da un'altra scheda: mostra la lista nuova.

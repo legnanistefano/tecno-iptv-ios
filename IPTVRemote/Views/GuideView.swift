@@ -100,6 +100,9 @@ struct GuideView: View {
         .guideProgramHost(pick: $pick, catchup: $catchup, onPlay: onPlay)
         // Tocco su un promemoria: chiudi la scheda canale, Live TV deve poter aprire il player.
         .onReceive(app.$pendingLiveStreamID) { id in if id != nil { detail = nil } }
+        // Link tecno://tab/… o ricerca (widget, Siri): chiudi la scheda canale.
+        .onReceive(app.$pendingTab) { t in if t != nil { detail = nil } }
+        .onReceive(app.$pendingSearch) { q in if q != nil { detail = nil } }
         .task { app.ensureEPG() }
         .onAppear { reminders.pruneExpired() }
         .reminderDeniedAlert($reminderDenied)

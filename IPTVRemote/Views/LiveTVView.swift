@@ -20,6 +20,8 @@ struct LiveTVView: View {
     @State private var guideOpen = false
     /// Multischermo (2 o 4 canali insieme).
     @State private var showMultiView = false
+    /// Guida TV aperta da Siri / widget (tecno://tab/guida).
+    @State private var guideFromLink = false
     @AppStorage("sortLive") private var sort = 0
 
     /// Categorie escluse: controllo genitori + nascoste a mano.
@@ -108,9 +110,19 @@ struct LiveTVView: View {
             .fullScreenCover(isPresented: $showMultiView) {
                 MultiViewScreen(channels: allVisible, categoryChannels: filtered)
                     .environmentObject(app)
+            .navigationDestination(isPresented: $guideFromLink) {
+                GuideView(channels: filtered) { ch in play(ch) }
+                    .onAppear { guideOpen = true }
+                    .onDisappear { guideOpen = false }
             }
         }
         .task { if case .idle = state { await load() } }
+        // "Apri la guida" (Siri, widget): la Guida TV sopra la lista dei canali.
+        .onReceive(app.$pendingOpenGuide) { open in
+            guard open else { return }
+            Task { @MainActor in app.pendingOpenGuide = false }
+            if !guideOpen { guideFromLink = true }
+        }
         // "Aggiorna adesso" dalle Impostazioni o da un'altra scheda: mostra la lista nuova.
         .onChange(of: app.catalogUpdated[.live]) { _ in
             if case .loaded = state { Task { await load() } }
@@ -424,6 +436,9 @@ struct ChannelSheet: View {
             .onAppear { reminders.pruneExpired() }
             // Tocco su un promemoria: chiudi la scheda (anche se aperta da Cerca o dalla Guida TV).
             .onReceive(app.$pendingLiveStreamID) { id in if id != nil { dismiss() } }
+            // Link tecno://tab/… o ricerca (widget, Siri): chiudi la scheda (e il suo player).
+            .onReceive(app.$pendingTab) { t in if t != nil { dismiss() } }
+            .onReceive(app.$pendingSearch) { q in if q != nil { dismiss() } }
             .reminderDeniedAlert($reminderDenied)
             .fullScreenCover(item: $playURL) { url in
                 PlayerView(url: url, title: playTitle, live: !playingCatchup)

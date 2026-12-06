@@ -26,7 +26,12 @@ struct IPTVRemoteApp: App {
                 .environmentObject(vpn)
                 .preferredColorScheme(.dark)
                 // tecno://vpn: ritorno dal Comando Rapido "Attiva VPN" → ricontrolla la VPN.
-                .onOpenURL { url in _ = vpn.handleOpenURL(url) }
+                // Gli altri link tecno:// (widget, Siri, Comandi Rapidi): canali, schede,
+                // guida e ricerca (vedi DeepLinkRouter).
+                .onOpenURL { url in
+                    if vpn.handleOpenURL(url) { return }
+                    DeepLinkRouter.handle(url, app: app)
+                }
         }
         // Tornando nell'app (es. da OpenVPN Connect) ricontrolla se la VPN è attiva.
         .onChange(of: scenePhase) { phase in

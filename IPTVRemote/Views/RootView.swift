@@ -77,5 +77,27 @@ struct MainTabView: View {
         .onChange(of: app.pendingLiveStreamID) { id in
             if id != nil { tab = .live }
         }
+        // Link tecno://tab/… (widget, Siri, Comandi Rapidi). Anche ad app appena aperta:
+        // onReceive riceve subito il valore in attesa. Come sopra, si azzera dopo la notifica.
+        .onReceive(app.$pendingTab) { name in
+            guard let name else { return }
+            Task { @MainActor in
+                if app.pendingTab == name { app.pendingTab = nil }
+            }
+            switch name {
+            case "film": tab = .movies
+            case "serie": tab = .series
+            case "cerca": tab = .search
+            case "download": tab = .downloads
+            case "guida":
+                tab = .live
+                app.pendingOpenGuide = true     // la apre LiveTVView
+            default: tab = .live
+            }
+        }
+        // Ricerca da Siri / tecno://cerca?q=…: il testo lo prende SearchView.
+        .onReceive(app.$pendingSearch) { q in
+            if q != nil { tab = .search }
+        }
     }
 }

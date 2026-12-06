@@ -73,6 +73,14 @@ struct SearchView: View {
             .settingsToolbar()
         }
         .task { await prepare() }
+        // "Cerca in Tecno" (Siri) e tecno://cerca?q=…: scrive il testo nella ricerca.
+        .onReceive(app.$pendingSearch) { text in
+            guard let text else { return }
+            Task { @MainActor in
+                if app.pendingSearch == text { app.pendingSearch = nil }
+            }
+            query = text
+        }
         .onChange(of: app.catalogUpdated) { _ in
             guard ready else { return }
             Task { await prepare(force: true) }

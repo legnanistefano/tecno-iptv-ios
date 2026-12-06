@@ -6,6 +6,8 @@ options:
   deploymentTarget:
     iOS: "16.0"
   createIntermediateGroups: true
+  # Lingua di sviluppo italiana: le frasi per Siri (App Shortcuts) sono in italiano.
+  developmentLanguage: it
 
 packages:
   XtreamKit:
@@ -65,6 +67,11 @@ targets:
         ENABLE_BITCODE: NO
         CLANG_CXX_LIBRARY: libc++
     dependencies:
+      # >>> widget (feat/siri): estensione WidgetKit incorporata in PlugIns/
+      - target: TecnoWidget
+        embed: true
+        codeSign: false
+      # <<< widget (feat/siri)
       - package: XtreamKit
       # Lettore universale (libVLC). Lo scarica la CI in Vendor/ prima della build.
       - framework: Vendor/MobileVLCKit.xcframework
@@ -87,3 +94,36 @@ targets:
       - sdk: libz.tbd
       - sdk: libbz2.tbd
       - sdk: libiconv.tbd
+
+  # >>> widget (feat/siri): estensione WidgetKit "TecnoWidget" (scorciatoie fisse con
+  # link tecno://, nessun App Group). Finisce in IPTVRemote.app/PlugIns/TecnoWidget.appex.
+  TecnoWidget:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - TecnoWidget
+    info:
+      path: TecnoWidget/Info.plist
+      properties:
+        CFBundleDisplayName: Tecno
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: it.iptvremote.app.widget
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        GENERATE_INFOPLIST_FILE: NO
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SWIFT_VERSION: "5.7"
+        SKIP_INSTALL: YES
+        APPLICATION_EXTENSION_API_ONLY: YES
+        ENABLE_BITCODE: NO
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks"
+    dependencies:
+      - sdk: WidgetKit.framework
+      - sdk: SwiftUI.framework
+  # <<< widget (feat/siri)

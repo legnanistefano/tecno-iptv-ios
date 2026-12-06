@@ -111,6 +111,7 @@ final class AppState: ObservableObject {
     var isM3U: Bool { account?.isM3U == true }
 
     init() {
+        Self.current = self      // raggiungibile da Siri / Comandi Rapidi (App Intents)
         loadPersisted()
         if let data = Keychain.load(),
            let acc = try? JSONDecoder().decode(XtreamAccount.self, from: data) {
@@ -791,6 +792,17 @@ final class AppState: ObservableObject {
         categoryOrder[kind] = nil
         defaults.removeObject(forKey: orderKey(kind))
     }
+
+    // MARK: - Siri, Comandi Rapidi e link tecno:// (deep link)
+
+    /// Scheda da aprire (tecno://tab/…): "live", "film", "serie", "cerca", "download", "guida".
+    @Published var pendingTab: String?
+    /// Testo da cercare nella scheda Cerca (tecno://cerca?q=…, "Cerca in Tecno").
+    @Published var pendingSearch: String?
+    /// Apri la Guida TV sopra la scheda Live TV ("Apri la guida", widget).
+    @Published var pendingOpenGuide = false
+    /// L'istanza attiva (una sola, creata dall'App): la usano gli App Intents.
+    static weak var current: AppState?
 
     // MARK: - persistenza
 

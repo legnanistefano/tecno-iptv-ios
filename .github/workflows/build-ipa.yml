@@ -113,9 +113,43 @@ jobs:
           (cd build && zip -qr -9 Tecno-unsigned.ipa Payload)
           ls -lh build/*.ipa
 
+      # >>> widget (feat/siri): controllo del widget + seconda IPA senza estensioni
+      - name: Controlla il widget e crea l'IPA senza widget
+        run: |
+          set -eo pipefail
+          APPEX="build/Payload/IPTVRemote.app/PlugIns/TecnoWidget.appex"
+          if [ ! -d "$APPEX" ]; then
+            echo "ERRORE: il widget non e' nell'app ($APPEX)"
+            ls -la build/Payload/IPTVRemote.app/PlugIns 2>/dev/null || echo "(nessuna cartella PlugIns)"
+            exit 1
+          fi
+          echo "Widget incorporato:"; ls -la "$APPEX"
+          /usr/libexec/PlistBuddy -c 'Print :NSExtension' "$APPEX/Info.plist"
+          # Elenco in una variabile: con pipefail, "unzip | grep -q" puo' fallire per SIGPIPE.
+          LIST=$(unzip -l build/Tecno-unsigned.ipa)
+          if ! grep -q 'Payload/IPTVRemote.app/PlugIns/TecnoWidget.appex/' <<< "$LIST"; then
+            echo "ERRORE: Tecno-unsigned.ipa non contiene PlugIns/TecnoWidget.appex"; exit 1
+          fi
+          # Ripiego per Impactor: stessa app senza PlugIns/ (se rifiuta l'estensione).
+          rm -rf build/senza-widget
+          mkdir -p build/senza-widget
+          cp -R build/Payload build/senza-widget/
+          rm -rf build/senza-widget/Payload/*.app/PlugIns
+          (cd build/senza-widget && zip -qr -9 ../Tecno-unsigned-senza-widget.ipa Payload)
+          LIST=$(unzip -l build/Tecno-unsigned-senza-widget.ipa)
+          if grep -q '/PlugIns/' <<< "$LIST"; then
+            echo "ERRORE: l'IPA senza widget contiene ancora PlugIns/"; exit 1
+          fi
+          ls -lh build/*.ipa
+      # <<< widget (feat/siri)
+
       - name: Carica l'artifact IPA
         uses: actions/upload-artifact@v4
         with:
           name: Tecno-unsigned-ipa
-          path: build/Tecno-unsigned.ipa
+          # >>> widget (feat/siri): due file nello stesso artifact (con e senza widget)
+          path: |
+            build/Tecno-unsigned.ipa
+            build/Tecno-unsigned-senza-widget.ipa
+          # <<< widget (feat/siri)
           if-no-files-found: error

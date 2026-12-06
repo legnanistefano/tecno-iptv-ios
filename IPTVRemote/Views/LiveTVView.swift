@@ -18,6 +18,8 @@ struct LiveTVView: View {
     /// Guida TV aperta sopra la lista: la sua scheda canale si chiude da sola
     /// a un promemoria, ma va lasciato il tempo all'animazione.
     @State private var guideOpen = false
+    /// Guida TV aperta da Siri / widget (tecno://tab/guida).
+    @State private var guideFromLink = false
     @AppStorage("sortLive") private var sort = 0
 
     /// Categorie escluse: controllo genitori + nascoste a mano.
@@ -98,8 +100,19 @@ struct LiveTVView: View {
                 }
             }
             .settingsToolbar()
+            .navigationDestination(isPresented: $guideFromLink) {
+                GuideView(channels: filtered) { ch in play(ch) }
+                    .onAppear { guideOpen = true }
+                    .onDisappear { guideOpen = false }
+            }
         }
         .task { if case .idle = state { await load() } }
+        // "Apri la guida" (Siri, widget): la Guida TV sopra la lista dei canali.
+        .onReceive(app.$pendingOpenGuide) { open in
+            guard open else { return }
+            Task { @MainActor in app.pendingOpenGuide = false }
+            if !guideOpen { guideFromLink = true }
+        }
         // "Aggiorna adesso" dalle Impostazioni o da un'altra scheda: mostra la lista nuova.
         .onChange(of: app.catalogUpdated[.live]) { _ in
             if case .loaded = state { Task { await load() } }

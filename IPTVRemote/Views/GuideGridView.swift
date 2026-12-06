@@ -519,6 +519,8 @@ private struct GuideGridScrollDriver: UIViewRepresentable {
         let tap = UITapGestureRecognizer(target: context.coordinator,
                                          action: #selector(Coordinator.tapped(_:)))
         tap.require(toFail: long)
+        long.delegate = context.coordinator
+        tap.delegate = context.coordinator
         sv.addGestureRecognizer(long)
         sv.addGestureRecognizer(tap)
 
@@ -547,7 +549,7 @@ private struct GuideGridScrollDriver: UIViewRepresentable {
     }
 
     @MainActor
-    final class Coordinator: NSObject, UIScrollViewDelegate {
+    final class Coordinator: NSObject, UIScrollViewDelegate, UIGestureRecognizerDelegate {
         var parent: GuideGridScrollDriver
         /// Durante updateUIView lo stato SwiftUI non si cambia subito.
         var updating = false
@@ -562,6 +564,12 @@ private struct GuideGridScrollDriver: UIViewRepresentable {
             } else {
                 parent.onScroll(p)
             }
+        }
+
+        /// Il tocco che ferma uno scorrimento in corso serve solo a fermarlo: non apre nulla.
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            guard let sv = gestureRecognizer.view as? UIScrollView else { return true }
+            return !(sv.isDecelerating || sv.isDragging)
         }
 
         @objc func tapped(_ g: UITapGestureRecognizer) {

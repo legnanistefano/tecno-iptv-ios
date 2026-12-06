@@ -102,6 +102,8 @@ struct PlayerView: View {
 
     // Differita dall'archivio (catchup): istante reale da cui parte il file d'archivio.
     @State private var archiveStart: Date?
+    /// Momento della richiesta dell'archivio: il file arriva solo fin lì (fine del pezzo).
+    @State private var archiveEnd: Date?
     @State private var archiveTask: Task<Void, Never>?
 
     // Timer di spegnimento
@@ -842,6 +844,7 @@ struct PlayerView: View {
         airPlay = nil
         pipLaunch = nil
         archiveStart = nil
+        archiveEnd = nil
         if live, index < channels.count, app.client?.playbackURL(live: channels[index]) != nil {
             openLive(index)
         } else {
@@ -867,6 +870,7 @@ struct PlayerView: View {
         guard i < channels.count, let u = app.client?.playbackURL(live: channels[i]) else { return }
         archiveTask?.cancel(); archiveTask = nil
         archiveStart = nil
+        archiveEnd = nil
         vlc.switchTo(url: u, live: true, resetTuning: resetTuning)
         UserDefaults.standard.set(channels[i].streamId, forKey: "lastLiveChannel")
         commitChannel(i)
@@ -879,6 +883,7 @@ struct PlayerView: View {
             openLive(index, resetTuning: false)
         } else {
             archiveStart = nil
+            archiveEnd = nil
             vlc.switchTo(url: url, live: true, resetTuning: false)
         }
         if let message { showToast(message) }
@@ -893,7 +898,7 @@ struct PlayerView: View {
     }
 
     /// Riproduce l'archivio (catchup) del canale da `target` fino ad adesso: a fine file
-    /// si è raggiunta la diretta e si torna dal vivo (handleEnded).
+    /// si chiede il pezzo successivo, o si torna dal vivo se manca poco (handleEnded).
     private func playArchive(from target: Date, message: String?) {
         guard canCatchup, let c = app.client else {
             returnToLive("Archivio non disponibile: di nuovo in diretta")
@@ -921,6 +926,7 @@ struct PlayerView: View {
                 return
             }
             archiveStart = minuteStart
+            archiveEnd = now
             // On-demand per VLC: la pausa è una pausa vera e le cadute riprendono dal punto raggiunto.
             vlc.switchTo(url: u, live: false, startSeconds: offset, resetTuning: false)
             if let message { showToast(message) }
@@ -980,8 +986,17 @@ struct PlayerView: View {
     /// Fine vera del contenuto on-demand (segnalata da VLC).
     private func handleEnded() {
         if live {
-            // L'archivio della differita è finito: si è raggiunta la diretta.
-            if didBegin, archiveStart != nil { returnToLive("Hai raggiunto la diretta") }
+            // Fine del pezzo d'archivio: l'archivio arriva solo al momento della richiesta,
+            // quindi si è ancora indietro. Si chiede il pezzo successivo dal punto raggiunto;
+            // si torna in diretta solo se manca meno di un minuto.
+            if didBegin, archiveStart != nil, !inSystemPlayer {
+                let b = max(0, Date().timeIntervalSince(archiveEnd ?? Date()))
+                if canCatchup && b >= 60 {
+                    playArchive(from: Date().addingTimeInterval(-b), message: nil)
+                } else {
+                    returnToLive("Hai raggiunto la diretta")
+                }
+            }
             return
         }
         guard didBegin else { return }
@@ -1250,8 +1265,18 @@ struct PlayerView: View {
     /// Ogni secondo (anche a schermo bloccato, finché c'è audio): aggiorna la stima e scatta.
     private func checkSleepTimer() {
         guard sleepTimer != nil, !sleepFading else { return }
-        if case .contentEnd? = sleepTimer, !inSystemPlayer, vlc.playing, let e = contentEndEstimate() {
-            sleepTimer = .contentEnd(e)
+        // Stima aggiornata anche in pausa: il tempo non avanza, la scadenza si sposta con l'orologio.
+        if case .contentEnd? = sleepTimer {
+            if inSystemPlayer {
+                if let sys = AirPlayPlaybackModel.active {
+                    let d = sys.player.currentItem?.duration.seconds ?? 0
+                    if d.isFinite, d > 0 {
+                        sleepTimer = .contentEnd(Date().addingTimeInterval(max(0, d - sys.currentSeconds)))
+                    }
+                }
+            } else if let e = contentEndEstimate() {
+                sleepTimer = .contentEnd(e)
+            }
         }
         if let d = sleepDeadline, d <= Date() { performSleep() }
     }

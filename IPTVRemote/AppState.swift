@@ -800,6 +800,22 @@ final class AppState: ObservableObject {
         defaults.removeObject(forKey: orderKey(kind))
     }
 
+    // MARK: - ripristino da backup (BackupService)
+
+    /// Rilegge da UserDefaults e Portachiavi ciò che un backup ha appena ripristinato:
+    /// preferiti, ripresa visione, controllo genitori, formato, account salvati,
+    /// canali recenti e categorie dell'account attivo.
+    func reloadAfterRestore() {
+        resumeSaveTask?.cancel(); resumeSaveTask = nil
+        resume = [:]; resumeMeta = [:]
+        if defaults.object(forKey: "autoRefreshHours") == nil, autoRefreshHours != 12 { autoRefreshHours = 12 }
+        if defaults.string(forKey: "liveFormat") == nil, preferredFormat != .m3u8 { preferredFormat = .m3u8 }
+        loadPersisted()
+        adultUnlocked = false
+        reloadAccountLists()
+        objectWillChange.send()
+    }
+
     // MARK: - persistenza
 
     private func loadPersisted() {

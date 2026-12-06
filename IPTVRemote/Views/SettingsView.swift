@@ -89,6 +89,14 @@ struct SettingsView: View {
                 }
 
                 Section {
+                    NavigationLink {
+                        BackupView()
+                    } label: {
+                        Label("Backup e ripristino", systemImage: "externaldrive")
+                    }
+                }
+
+                Section {
                     Button(role: .destructive) { confirmLogout = true } label: {
                         Text("Esci dall'account")
                     }

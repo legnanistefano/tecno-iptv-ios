@@ -96,6 +96,7 @@ struct PlayerView: View {
 
     // Chromecast (pannello CastPickerSheet)
     @State private var chromecast: ChromecastLaunch?
+    @State private var castTookOver = false   // la TV ha preso il posto di VLC (resta vero anche chiudendo il pannello)
 
     private struct AirPlayLaunch: Equatable { let url: URL; let start: Double }
 
@@ -187,6 +188,7 @@ struct PlayerView: View {
         .sheet(item: $chromecast) { c in
             CastPickerSheet(
                 url: c.url, title: currentTitle, live: live, startSeconds: c.start,
+                tookOver: $castTookOver,
                 onStartedCasting: {
                     // La TV scarica il flusso da sola: l'iPhone si ferma (spesso è ammessa una sola connessione).
                     cancelNextEpisode()

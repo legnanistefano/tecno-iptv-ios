@@ -267,6 +267,9 @@ final class CastManager: ObservableObject {
             errorText = "\(device.name) non è più raggiungibile. Riprova la ricerca."
             return
         }
+        // Nuovo contenuto: niente posizione rimasta dalla trasmissione precedente.
+        position = media.live ? 0 : max(0, media.startSeconds)
+        duration = 0
         let sm = GCKCastContext.sharedInstance().sessionManager
         let state = Self.mapState(sm.connectionState)
         if state == .connected && connectedDeviceID == device.id {
@@ -321,6 +324,8 @@ final class CastManager: ObservableObject {
     func loadMedia(_ media: CastMedia) {
         errorText = nil
         lastMedia = media
+        position = media.live ? 0 : max(0, media.startSeconds)
+        duration = 0
         loading = true
         guard GCKCastContext.isSharedInstanceInitialized() else { pendingMedia = media; return }
         let sm = GCKCastContext.sharedInstance().sessionManager

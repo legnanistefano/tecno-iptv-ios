@@ -18,19 +18,21 @@ struct CastPickerSheet: View {
     @ObservedObject private var cast = CastManager.shared
     @Environment(\.dismiss) private var dismiss
 
-    @State private var tookOver = false          // la riproduzione è passata dall'iPhone alla TV
+    @Binding var tookOver: Bool                  // la riproduzione è passata dall'iPhone alla TV (vive in PlayerView: sopravvive alla riapertura del pannello)
     @State private var slowSearch = false        // nessun dispositivo dopo qualche secondo
     @State private var scrubbing = false
     @State private var scrubValue: Double = 0
     @State private var volumeDraft: Float?
 
     init(url: URL, title: String, live: Bool, startSeconds: Double = 0,
+         tookOver: Binding<Bool> = .constant(false),
          onStartedCasting: @escaping () -> Void = {},
          onStoppedCasting: @escaping (Double) -> Void = { _ in }) {
         self.url = url
         self.title = title
         self.live = live
         self.startSeconds = startSeconds
+        self._tookOver = tookOver
         self.onStartedCasting = onStartedCasting
         self.onStoppedCasting = onStoppedCasting
     }

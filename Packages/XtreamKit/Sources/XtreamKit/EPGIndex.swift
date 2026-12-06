@@ -67,6 +67,123 @@ public struct EPGIndex: Codable, Sendable {
     }
 }
 
+// MARK: - Guida a griglia e ricerca nella guida
+
+extension EPGIndex {
+
+    /// Programmi di un canale che si sovrappongono a [from, to), ordinati per inizio.
+    /// Ricerca binaria: la griglia la chiama per ogni riga visibile a ogni scorrimento.
+    public func programsInWindow(for channelId: String?, from: Date, to: Date) -> [EPGProgram] {
+        let list = programs(for: channelId)
+        guard !list.isEmpty, from < to else { return [] }
+        // ultimo programma iniziato entro `from`
+        var lo = 0, hi = list.count - 1, found = -1
+        while lo <= hi {
+            let mid = (lo + hi) / 2
+            if list[mid].start <= from { found = mid; lo = mid + 1 } else { hi = mid - 1 }
+        }
+        var first = max(found, 0)
+        // guide con programmi sovrapposti: torna indietro finché ce n'è ancora uno in onda
+        var back = 0
+        while first > 0, back < 8, list[first - 1].stop > from {
+            first -= 1
+            back += 1
+        }
+        var out: [EPGProgram] = []
+        var i = first
+        while i < list.count, list[i].start < to {
+            if list[i].stop > from { out.append(list[i]) }
+            i += 1
+        }
+        return out
+    }
+
+    /// Programmi nella finestra [from, to) per più canali, per id XMLTV (minuscolo).
+    public func programsInWindow(for channelIds: [String?], from: Date, to: Date) -> [String: [EPGProgram]] {
+        var out: [String: [EPGProgram]] = [:]
+        for raw in channelIds {
+            guard let id = raw?.lowercased(), !id.isEmpty, out[id] == nil else { continue }
+            let list = programsInWindow(for: id, from: from, to: to)
+            if !list.isEmpty { out[id] = list }
+        }
+        return out
+    }
+
+    /// Intervallo coperto dalla guida per i canali indicati: inizio del primo programma
+    /// e fine dell'ultimo. nil se nessuno dei canali ha programmi.
+    public func coveredRange(for channelIds: [String?]) -> ClosedRange<Date>? {
+        var lo: Date?
+        var hi: Date?
+        var seen = Set<String>()
+        for raw in channelIds {
+            guard let id = raw?.lowercased(), !id.isEmpty, seen.insert(id).inserted,
+                  let list = byChannel[id], let first = list.first, let last = list.last else { continue }
+            if lo == nil || first.start < lo! { lo = first.start }
+            if hi == nil || last.stop > hi! { hi = last.stop }
+        }
+        guard let a = lo, let b = hi, a < b else { return nil }
+        return a...b
+    }
+}
+
+/// Indice per cercare i programmi per titolo, senza distinzione di maiuscole e accenti.
+/// I titoli vengono normalizzati una volta sola (costruirlo fuori dal thread principale:
+/// con guide grandi sono centinaia di migliaia di programmi); ogni ricerca è poi un
+/// semplice confronto di stringhe.
+public struct EPGSearchIndex: Sendable {
+
+    struct Entry: Sendable {
+        let key: String
+        let program: EPGProgram
+    }
+
+    private let entries: [Entry]
+
+    /// Numero di programmi indicizzati.
+    public var count: Int { entries.count }
+
+    /// - Parameters:
+    ///   - channelIds: id XMLTV (minuscoli) dei canali in cui cercare. nil = tutti.
+    ///   - from/to: tiene solo i programmi che si sovrappongono a questa finestra (nil = tutti).
+    public init(index: EPGIndex, channelIds: Set<String>?, from: Date? = nil, to: Date? = nil) {
+        var out: [Entry] = []
+        for (id, list) in index.byChannel {
+            if let w = channelIds, !w.contains(id) { continue }
+            for p in list {
+                if let from, p.stop <= from { continue }
+                if let to, p.start >= to { continue }
+                out.append(Entry(key: Self.normalize(p.title), program: p))
+            }
+        }
+        entries = out
+    }
+
+    /// Minuscolo, senza accenti e senza differenze di larghezza ("Città" -> "citta").
+    public static func normalize(_ s: String) -> String {
+        s.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive],
+                  locale: Locale(identifier: "it_IT"))
+    }
+
+    /// Programmi il cui titolo contiene tutte le parole cercate, ordinati per inizio.
+    /// - Parameter limit: numero massimo di risultati (0 = nessun limite).
+    public func search(_ query: String, limit: Int = 0) -> [EPGProgram] {
+        let words = Self.normalize(query)
+            .split(whereSeparator: { $0 == " " || $0 == "\t" || $0 == "\n" })
+            .map(String.init)
+        guard !words.isEmpty else { return [] }
+        var out: [EPGProgram] = []
+        for (n, e) in entries.enumerated() {
+            if n % 4096 == 0, Task.isCancelled { return [] }
+            var ok = true
+            for w in words where !e.key.contains(w) { ok = false; break }
+            if ok { out.append(e.program) }
+        }
+        out.sort { $0.start == $1.start ? $0.channelId < $1.channelId : $0.start < $1.start }
+        if limit > 0, out.count > limit { return Array(out.prefix(limit)) }
+        return out
+    }
+}
+
 /// Parser XMLTV "a flusso" (SAX): legge il file da disco senza caricarlo tutto in
 /// memoria — le guide dei provider IPTV pesano anche centinaia di MB.
 /// Tiene solo i canali richiesti e solo la finestra di tempo indicata.

@@ -132,6 +132,9 @@ struct SeriesDetailView: View {
     @State private var episodes: [XtreamEpisode] = []
     @State private var state: LoadState<Void> = .idle
     @State private var episodeLaunch: SeriesEpisodeLaunch?
+    // Scarica/annulla stagione: richiesta di conferma e stagione di cui si stima la dimensione.
+    @State private var seasonAsk: SeasonDownloadAsk?
+    @State private var estimatingSeason: Int?
 
     private var bySeason: [(season: Int, items: [XtreamEpisode])] {
         let groups = Dictionary(grouping: episodes) { $0.season ?? 0 }
@@ -151,7 +154,7 @@ struct SeriesDetailView: View {
                         .listRowInsets(EdgeInsets())
                         .listRowSeparator(.hidden)
                     ForEach(bySeason, id: \.season) { group in
-                        Section("Stagione \(group.season)") {
+                        Section {
                             ForEach(group.items) { ep in
                                 Button { play(ep) } label: {
                                     HStack {
@@ -170,11 +173,19 @@ struct SeriesDetailView: View {
                                 }
                                 .swipeActions(edge: .trailing) { episodeSwipe(ep) }
                             }
+                        } header: {
+                            seasonHeader(group.season, group.items)
                         }
                     }
                 }
                 .listStyle(.plain)
             }
+        }
+        .confirmationDialog(seasonAsk?.title ?? "", isPresented: seasonAskShown,
+                            titleVisibility: .visible, presenting: seasonAsk) { ask in
+            seasonAskActions(ask)
+        } message: { ask in
+            Text(seasonAskMessage(ask))
         }
         .navigationTitle(series.name)
         .navigationBarTitleDisplayMode(.inline)
@@ -250,7 +261,7 @@ struct SeriesDetailView: View {
         switch downloads.item(id: key)?.state {
         case .completed:
             Button(role: .destructive) { downloads.remove(id: key) } label: { Label("Elimina", systemImage: "trash") }
-        case .downloading:
+        case .downloading, .queued:
             Button { downloads.pause(id: key) } label: { Label("Pausa", systemImage: "pause") }.tint(.orange)
         case .paused, .failed:
             Button { downloads.resume(id: key) } label: { Label("Riprendi", systemImage: "arrow.clockwise") }.tint(.blue)
@@ -310,4 +321,180 @@ private struct SeriesEpisodeLaunch: Identifiable {
     let id = UUID()
     let queue: [EpisodeQueueItem]
     let index: Int
+}
+
+// MARK: - Scarica stagione
+
+/// Conferma per scaricare (o annullare) una stagione intera.
+private struct SeasonDownloadAsk: Identifiable {
+    enum Kind { case download, cancel }
+    let kind: Kind
+    let season: Int
+    let episodes: [XtreamEpisode]   // episodi interessati
+    let estimate: Int64?            // byte stimati (solo per lo scaricamento)
+
+    var id: String { (kind == .download ? "d" : "c") + String(season) }
+    var title: String {
+        kind == .download ? "Scaricare la stagione \(season)?"
+                          : "Annullare i download della stagione \(season)?"
+    }
+}
+
+extension SeriesDetailView {
+    /// Episodi ancora da scaricare: mai avviati, in pausa o falliti.
+    private func seasonPending(_ eps: [XtreamEpisode]) -> [XtreamEpisode] {
+        eps.filter { ep in
+            switch downloads.item(id: "ep:\(ep.id)")?.state {
+            case .completed, .downloading, .queued: return false
+            default: return true
+            }
+        }
+    }
+
+    /// Episodi con un download iniziato e non finito (in coda, in corso, in pausa, fallito).
+    private func seasonUnfinished(_ eps: [XtreamEpisode]) -> [XtreamEpisode] {
+        eps.filter { ep in
+            guard let st = downloads.item(id: "ep:\(ep.id)")?.state else { return false }
+            return st != .completed
+        }
+    }
+
+    /// Almeno un episodio della stagione sta scaricando, aspetta il turno o è in pausa.
+    private func seasonBusy(_ eps: [XtreamEpisode]) -> Bool {
+        eps.contains { ep in
+            let st = downloads.item(id: "ep:\(ep.id)")?.state
+            return st == .downloading || st == .queued || st == .paused
+        }
+    }
+
+    // Testata della stagione: titolo, quanti episodi sono scaricati e menu download.
+    @ViewBuilder private func seasonHeader(_ season: Int, _ eps: [XtreamEpisode]) -> some View {
+        let done = eps.filter { downloads.isDownloaded("ep:\($0.id)") }.count
+        let pending = seasonPending(eps)
+        let busy = seasonBusy(eps)
+        HStack(spacing: 8) {
+            Text("Stagione \(season)")
+            if done > 0 || busy {
+                Text("\(done)/\(eps.count) scaricati")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            if estimatingSeason == season {
+                ProgressView().controlSize(.small)
+            } else if pending.isEmpty && !busy {
+                // Tutta la stagione è già sul telefono.
+                Image(systemName: "arrow.down.circle.fill")
+                    .foregroundStyle(.green)
+                    .accessibilityLabel("Stagione scaricata")
+            } else {
+                Menu {
+                    if !pending.isEmpty {
+                        Button { askSeasonDownload(season, pending) } label: {
+                            Label(pending.count == 1 ? "Scarica stagione (1 episodio)"
+                                                     : "Scarica stagione (\(pending.count) episodi)",
+                                  systemImage: "arrow.down.circle")
+                        }
+                    }
+                    if busy {
+                        Button(role: .destructive) {
+                            seasonAsk = SeasonDownloadAsk(kind: .cancel, season: season,
+                                                          episodes: seasonUnfinished(eps), estimate: nil)
+                        } label: {
+                            Label("Annulla download della stagione", systemImage: "xmark.circle")
+                        }
+                    }
+                } label: {
+                    Image(systemName: "arrow.down.circle")
+                        .foregroundStyle(Color.accentColor)
+                }
+                .accessibilityLabel("Download della stagione \(season)")
+            }
+        }
+    }
+
+    /// Prepara la conferma con il numero di episodi e una stima della dimensione:
+    /// media degli episodi della serie già noti, altrimenti una richiesta HEAD al server.
+    private func askSeasonDownload(_ season: Int, _ pending: [XtreamEpisode]) {
+        downloads.setServerConnectionLimit(app.userInfo?.maxConnections)
+        let known = episodes.compactMap { ep -> Int64? in
+            guard let it = downloads.item(id: "ep:\(ep.id)"), it.totalBytes > 0 else { return nil }
+            return it.totalBytes
+        }
+        let count = Int64(pending.count)
+        if !known.isEmpty {
+            let avg = known.reduce(Int64(0), +) / Int64(known.count)
+            seasonAsk = SeasonDownloadAsk(kind: .download, season: season, episodes: pending, estimate: avg * count)
+            return
+        }
+        guard let first = pending.first, let url = app.client?.playbackURL(episode: first) else {
+            seasonAsk = SeasonDownloadAsk(kind: .download, season: season, episodes: pending, estimate: nil)
+            return
+        }
+        estimatingSeason = season
+        Task {
+            let one = await downloads.estimateSize(of: url)
+            estimatingSeason = nil
+            seasonAsk = SeasonDownloadAsk(kind: .download, season: season, episodes: pending,
+                                          estimate: one.map { $0 * count })
+        }
+    }
+
+    /// Mette in coda gli episodi (stesso avvio del singolo episodio); quelli in pausa
+    /// o falliti riprendono da dove erano arrivati.
+    private func downloadSeason(_ eps: [XtreamEpisode]) {
+        downloads.setServerConnectionLimit(app.userInfo?.maxConnections)
+        for ep in eps {
+            let key = "ep:\(ep.id)"
+            switch downloads.item(id: key)?.state {
+            case .paused, .failed: downloads.resume(id: key)
+            case .completed, .downloading, .queued: continue
+            default: startDownload(ep)
+            }
+        }
+    }
+
+    private var seasonAskShown: Binding<Bool> {
+        Binding(get: { seasonAsk != nil }, set: { if !$0 { seasonAsk = nil } })
+    }
+
+    @ViewBuilder private func seasonAskActions(_ ask: SeasonDownloadAsk) -> some View {
+        switch ask.kind {
+        case .download:
+            Button(ask.episodes.count == 1 ? "Scarica 1 episodio" : "Scarica \(ask.episodes.count) episodi") {
+                downloadSeason(ask.episodes)
+            }
+            Button("Annulla", role: .cancel) {}
+        case .cancel:
+            Button(ask.episodes.count == 1 ? "Annulla 1 download" : "Annulla \(ask.episodes.count) download",
+                   role: .destructive) {
+                downloads.remove(ids: ask.episodes.map { "ep:\($0.id)" })
+            }
+            Button("Lascia continuare", role: .cancel) {}
+        }
+    }
+
+    private func seasonAskMessage(_ ask: SeasonDownloadAsk) -> String {
+        switch ask.kind {
+        case .download:
+            let n = ask.episodes.count
+            let what = n == 1 ? "1 episodio" : "\(n) episodi"
+            var lines: [String] = []
+            if let est = ask.estimate {
+                lines.append("\(what), circa \(downloads.formatBytes(est)).")
+            } else {
+                lines.append("\(what), dimensione non nota.")
+            }
+            if let free = downloads.freeBytes() {
+                lines.append("Spazio libero: \(downloads.formatBytes(free)).")
+                if let est = ask.estimate, est > free { lines.append("Attenzione: lo spazio potrebbe non bastare.") }
+            }
+            let maxN = downloads.maxConcurrent
+            lines.append(maxN == 1 ? "Uno alla volta: gli altri restano in coda e partono da soli."
+                                   : "Al massimo \(maxN) alla volta: gli altri restano in coda e partono da soli.")
+            if downloads.wifiOnly { lines.append("Solo Wi-Fi attivo.") }
+            return lines.joined(separator: "\n")
+        case .cancel:
+            return "I download non finiti di questa stagione vengono interrotti ed eliminati. Gli episodi già scaricati restano."
+        }
+    }
 }

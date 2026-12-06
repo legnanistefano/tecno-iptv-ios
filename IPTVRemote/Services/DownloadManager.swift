@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import Network
 import UIKit
 import UserNotifications
 
@@ -7,7 +8,7 @@ import UserNotifications
 
 /// Fasi di un download. Rawvalue stabile: viene salvato in JSON.
 enum DownloadState: String, Codable {
-    case queued        // in coda, task non ancora avviato
+    case queued        // in coda, task non ancora avviato (parte da solo quando si libera un posto)
     case downloading   // in corso
     case paused        // in pausa (dati di ripresa su disco)
     case completed     // file pronto su disco
@@ -29,6 +30,10 @@ struct DownloadItem: Identifiable, Codable, Equatable {
     var totalBytes: Int64           // -1 se il server non manda Content-Length
     var errorMessage: String?
     var addedAt: Date
+    /// Momento dell'ingresso in coda: decide l'ordine di partenza (nil nei vecchi indici).
+    var queuedAt: Date? = nil
+    /// true se il task è partito nella sessione "solo Wi-Fi" (per mostrare "In attesa del Wi-Fi").
+    var wifiOnly: Bool? = nil
 
     /// Percorso assoluto ricostruito OGNI VOLTA da `fileName`: la sandbox dell'app
     /// cambia a ogni reinstallazione/aggiornamento, quindi non si salva mai assoluto.
@@ -49,6 +54,13 @@ enum DownloadPaths {
         let dir = docs.appendingPathComponent("Downloads", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
+    }()
+
+    /// Cartella delle registrazioni delle dirette (Documents/Recordings), solo per
+    /// calcolare lo spazio occupato: la gestisce `RecordingStore`.
+    static let recordingsDir: URL = {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        return docs.appendingPathComponent("Recordings", isDirectory: true)
     }()
 
     /// Indice JSON in Application Support (fuori dai Documenti, non esportabile).
@@ -82,6 +94,18 @@ enum DownloadPaths {
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
         return String(s.unicodeScalars.map { allowed.contains($0) ? Character($0) : "_" })
     }
+
+    /// Byte occupati su disco da una cartella (sottocartelle e file nascosti compresi).
+    static func folderSize(_ dir: URL) -> Int64 {
+        let keys: [URLResourceKey] = [.isRegularFileKey, .totalFileAllocatedSizeKey, .fileSizeKey]
+        guard let en = FileManager.default.enumerator(at: dir, includingPropertiesForKeys: keys) else { return 0 }
+        var total: Int64 = 0
+        for case let u as URL in en {
+            guard let v = try? u.resourceValues(forKeys: Set(keys)), v.isRegularFile == true else { continue }
+            total += Int64(v.totalFileAllocatedSize ?? v.fileSize ?? 0)
+        }
+        return total
+    }
 }
 
 // MARK: - DownloadManager
@@ -90,9 +114,18 @@ enum DownloadPaths {
 /// `items`. I callback di URLSession arrivano su un thread di background e sono
 /// marcati `nonisolated`; rientrano sul main actor con `Task { @MainActor in … }`.
 ///
-/// Usa una sessione URLSession *in background* (demone di sistema `nsurlsessiond`):
+/// Usa sessioni URLSession *in background* (demone di sistema `nsurlsessiond`):
 /// i download proseguono con l'app in background e persino se l'app viene terminata,
 /// e iOS la rilancia a scaricamento finito (vedi `AppDelegate`).
+///
+/// Le sessioni sono DUE, con identificatori diversi (due sessioni in background con lo
+/// stesso identificatore non possono coesistere): una con la rete cellulare consentita
+/// (l'identificatore storico, così i task già avviati si ricollegano) e una "solo Wi-Fi".
+/// L'impostazione "Solo Wi-Fi" sceglie la sessione dei task NUOVI: quelli già partiti
+/// restano nella loro sessione e finiscono senza interruzioni.
+///
+/// Coda: al massimo 2 download alla volta (meno se l'abbonamento ha meno connessioni),
+/// gli altri restano "In coda" e partono da soli appena se ne libera uno.
 @MainActor
 final class DownloadManager: NSObject, ObservableObject {
 
@@ -102,32 +135,84 @@ final class DownloadManager: NSObject, ObservableObject {
 
     @Published private(set) var items: [DownloadItem] = []
 
-    /// Completion handler consegnato da iOS al risveglio per i download in background.
-    var backgroundCompletionHandler: (() -> Void)?
+    /// Solo Wi-Fi (predefinito: sì). Vale per i download che partono da ora in poi.
+    @Published var wifiOnly: Bool = (UserDefaults.standard.object(forKey: DownloadManager.wifiOnlyKey) as? Bool) ?? true {
+        didSet {
+            UserDefaults.standard.set(wifiOnly, forKey: Self.wifiOnlyKey)
+            // Quelli in coda useranno la sessione nuova; spegnendo "Solo Wi-Fi", i task
+            // "solo Wi-Fi" fermi tornano in coda per ripartire sulla rete cellulare.
+            if oldValue && !wifiOnly { requeueWiFiOnlyTasks() }
+            pumpQueue()
+        }
+    }
+
+    /// Rete attuale (da NWPathMonitor): serve a mostrare "In attesa del Wi-Fi".
+    @Published private(set) var networkOnline = true
+    @Published private(set) var networkExpensive = false
+
+    /// I download "solo Wi-Fi" sono fermi: niente rete, oppure rete cellulare/hotspot.
+    var waitingForWiFi: Bool { wifiOnly && (!networkOnline || networkExpensive) }
+
+    /// Completion handler consegnati da iOS al risveglio (uno per sessione con eventi).
+    /// `AppDelegate` assegna questa proprietà: ogni assegnazione si accoda.
+    var backgroundCompletionHandler: (() -> Void)? {
+        get { pendingBackgroundHandlers.first }
+        set { if let h = newValue { pendingBackgroundHandlers.append(h) } }
+    }
+    private var pendingBackgroundHandlers: [() -> Void] = []
 
     /// Soglia minima di spazio libero per avviare un download (500 MB).
     private let minFreeBytes: Int64 = 500 * 1024 * 1024
+
+    /// Download contemporanei al massimo (per cortesia verso il server).
+    private static let maxParallel = 2
 
     // Set di `fileName` con una pausa/annullamento richiesti: servono a distinguere
     // in `didCompleteWithError` una cancellazione voluta da un errore reale.
     private var pauseRequested: Set<String> = []
     private var cancelRequested: Set<String> = []
+    // Task "solo Wi-Fi" annullati per ripartire sulla rete cellulare (Solo Wi-Fi spento).
+    private var requeueRequested: Set<String> = []
 
-    private static let sessionID = "it.iptvremote.app.downloads"
-    private lazy var session: URLSession = {
-        let cfg = URLSessionConfiguration.background(withIdentifier: Self.sessionID)
+    /// La coda parte solo dopo la riconciliazione iniziale con i task ancora vivi:
+    /// un task avviato prima verrebbe scambiato per "interrotto".
+    private var reconciled = false
+
+    private static let wifiOnlyKey = "downloadsWiFiOnly"
+    private static let connectionLimitKey = "downloadsConnectionLimit"
+    private static let sessionID = "it.iptvremote.app.downloads"            // cellulare consentito (storica)
+    private static let wifiSessionID = "it.iptvremote.app.downloads.wifi"   // solo Wi-Fi
+
+    private lazy var cellularSession: URLSession = self.makeSession(id: Self.sessionID, wifiOnly: false)
+    private lazy var wifiSession: URLSession = self.makeSession(id: Self.wifiSessionID, wifiOnly: true)
+    /// Sessione per i task nuovi, secondo l'impostazione attuale.
+    private var currentSession: URLSession { wifiOnly ? wifiSession : cellularSession }
+
+    private let pathMonitor = NWPathMonitor()
+
+    private func makeSession(id: String, wifiOnly: Bool) -> URLSession {
+        let cfg = URLSessionConfiguration.background(withIdentifier: id)
         cfg.isDiscretionary = false            // parti subito, non aspettare condizioni "ideali"
         cfg.sessionSendsLaunchEvents = true     // rilancia l'app a download finito
-        cfg.allowsCellularAccess = true
+        cfg.allowsCellularAccess = !wifiOnly
+        cfg.allowsExpensiveNetworkAccess = !wifiOnly
         cfg.waitsForConnectivity = true
-        cfg.httpMaximumConnectionsPerHost = 4
+        cfg.httpMaximumConnectionsPerHost = Self.maxParallel
         return URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
-    }()
+    }
 
     private override init() {
         super.init()
         load()
-        _ = session          // crea la sessione → si ricollega ai task ancora vivi
+        // Crea ENTRAMBE le sessioni → si ricollegano ai task ancora vivi di ciascuna.
+        _ = cellularSession
+        _ = wifiSession
+        startNetworkMonitor()
+        // Tornando in primo piano: fai partire ciò che è rimasto in coda.
+        NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification,
+                                               object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.pumpQueue() }
+        }
         reconcileTasks()
     }
 
@@ -136,6 +221,10 @@ final class DownloadManager: NSObject, ObservableObject {
     func item(id: String) -> DownloadItem? { items.first { $0.id == id } }
     func isDownloaded(_ id: String) -> Bool { item(id: id)?.state == .completed }
 
+    /// Download che stanno scaricando adesso / in attesa del loro turno.
+    var activeCount: Int { items.filter { $0.state == .downloading }.count }
+    var queuedCount: Int { items.filter { $0.state == .queued }.count }
+
     /// URL del file locale SOLO se il download è completo e il file esiste davvero.
     /// È quello che la vista di riproduzione deve preferire.
     func localURL(for id: String) -> URL? {
@@ -143,11 +232,11 @@ final class DownloadManager: NSObject, ObservableObject {
         return FileManager.default.fileExists(atPath: it.fileURL.path) ? it.fileURL : nil
     }
 
-    /// Avvia (o riavvia) il download di un elemento. `ext` è l'estensione del
-    /// contenitore (mp4/mkv/avi) che arriva da Xtream.
+    /// Mette in coda il download di un elemento (parte subito se c'è un posto libero).
+    /// `ext` è l'estensione del contenitore (mp4/mkv/avi) che arriva da Xtream.
     @discardableResult
     func start(id: String, title: String, poster: String?, remoteURL: URL, ext: String?) -> Bool {
-        if let e = item(id: id), e.state == .completed || e.state == .downloading { return true }
+        if let e = item(id: id), e.state == .completed || e.state == .downloading || e.state == .queued { return true }
 
         let name = DownloadPaths.fileName(id: id, ext: ext)
         var it = item(id: id) ?? DownloadItem(
@@ -162,19 +251,28 @@ final class DownloadManager: NSObject, ObservableObject {
             upsert(it); save(); return false
         }
 
-        it.state = .downloading; it.errorMessage = nil
+        // Partenza da zero: i vecchi dati di ripresa (se c'erano) non valgono più.
+        removeResumeData(fileName: name)
+        it.fractionCompleted = 0; it.receivedBytes = 0
+        it.state = .queued; it.errorMessage = nil; it.queuedAt = Date()
         upsert(it)
-        launchTask(fileName: name, remoteURL: remoteURL, resumeData: nil)
         save()
+        pumpQueue()
         return true
     }
 
-    /// Mette in pausa un download in corso, conservando i dati di ripresa.
+    /// Mette in pausa un download in corso (conservando i dati di ripresa) o in coda.
     func pause(id: String) {
-        guard let it = item(id: id), it.state == .downloading else { return }
+        guard let it = item(id: id) else { return }
+        if it.state == .queued, let i = idx(id: id) {
+            items[i].state = .paused
+            save()
+            return
+        }
+        guard it.state == .downloading else { return }
         let name = it.fileName
         pauseRequested.insert(name)
-        session.getTasksWithCompletionHandler { _, _, downloads in
+        allDownloadTasks { downloads in
             if let task = downloads.first(where: { $0.taskDescription == name }) {
                 // Salva i dati di ripresa sia qui sia (come fallback) da didCompleteWithError.
                 task.cancel(byProducingResumeData: { data in
@@ -188,41 +286,114 @@ final class DownloadManager: NSObject, ObservableObject {
         }
     }
 
-    /// Riprende un download in pausa o fallito (usa i dati di ripresa se presenti).
+    /// Riprende un download in pausa o fallito (usa i dati di ripresa se presenti):
+    /// torna in coda e riparte appena c'è un posto libero.
     func resume(id: String) {
         guard var it = item(id: id), it.state == .paused || it.state == .failed else { return }
         guard availableBytes() > minFreeBytes else {
             it.state = .failed; it.errorMessage = "Spazio insufficiente"; upsert(it); save(); return
         }
-        let data = loadResumeData(fileName: it.fileName)
-        it.state = .downloading; it.errorMessage = nil; upsert(it)
-        launchTask(fileName: it.fileName, remoteURL: it.remoteURL, resumeData: data)
+        it.state = .queued; it.errorMessage = nil; it.queuedAt = Date()
+        upsert(it)
         save()
+        pumpQueue()
     }
 
-    /// Rimuove un download (in corso o completato): annulla il task, cancella il
-    /// file e i dati di ripresa, toglie l'elemento dall'elenco.
+    /// Rimuove un download (in corso, in coda o completato): annulla il task, cancella
+    /// il file e i dati di ripresa, toglie l'elemento dall'elenco.
     func remove(id: String) {
-        guard let it = item(id: id) else { return }
-        let name = it.fileName
-        // Solo un task attivo manda la conferma di annullamento che consuma questa voce.
-        if it.state == .downloading { cancelRequested.insert(name) }
-        session.getTasksWithCompletionHandler { _, _, downloads in
-            downloads.first(where: { $0.taskDescription == name })?.cancel()
+        remove(ids: [id])
+    }
+
+    /// Rimuove più download insieme; la coda riparte una volta sola alla fine
+    /// (così non si avviano task destinati a essere annullati subito dopo).
+    func remove(ids: [String]) {
+        var names: Set<String> = []
+        for id in ids {
+            guard let it = item(id: id) else { continue }
+            let name = it.fileName
+            // Solo un task attivo manda la conferma di annullamento che consuma questa voce.
+            if it.state == .downloading { cancelRequested.insert(name) }
+            names.insert(name)
+            try? FileManager.default.removeItem(at: it.fileURL)
+            removeResumeData(fileName: name)
+            items.removeAll { $0.id == id }
         }
-        try? FileManager.default.removeItem(at: it.fileURL)
-        removeResumeData(fileName: name)
-        items.removeAll { $0.id == id }
+        guard !names.isEmpty else { return }
+        // Il posto di un task annullato si libera solo quando il task è finito davvero
+        // (vedi `handleCompletion`); se non è già più vivo, si libera subito qui.
+        let cancelling = names.intersection(cancelRequested)
+        allDownloadTasks { downloads in
+            let live = Set(downloads.compactMap { $0.taskDescription })
+            for t in downloads where names.contains(t.taskDescription ?? "") { t.cancel() }
+            let gone = cancelling.subtracting(live)
+            if !gone.isEmpty {
+                Task { @MainActor in
+                    for n in gone { self.cancelRequested.remove(n) }
+                    self.pumpQueue()
+                }
+            }
+        }
         save()
+        // Serve quando si tolgono solo elementi in coda/in pausa/completati.
+        pumpQueue()
+    }
+
+    /// Limite di connessioni dell'abbonamento (`max_connections` di Xtream): la coda
+    /// non supera mai questo numero. Salvato, perché la coda può ripartire anche
+    /// a un risveglio in background, quando l'account non è ancora caricato.
+    func setServerConnectionLimit(_ n: Int?) {
+        guard let n = n, n > 0 else { return }
+        if UserDefaults.standard.integer(forKey: Self.connectionLimitKey) != n {
+            UserDefaults.standard.set(n, forKey: Self.connectionLimitKey)
+        }
+    }
+
+    /// Quanti download possono girare insieme adesso.
+    var maxConcurrent: Int {
+        let limit = UserDefaults.standard.integer(forKey: Self.connectionLimitKey)   // 0 = sconosciuto
+        return limit > 0 ? max(1, min(Self.maxParallel, limit)) : Self.maxParallel
+    }
+
+    // MARK: Coda
+
+    /// Avvia i download in coda (dal più vecchio) finché ci sono posti liberi.
+    private func pumpQueue() {
+        guard reconciled else { return }
+        var changed = false
+        // Gli annullamenti non ancora conclusi tengono ancora aperta la connessione:
+        // contano come posti occupati (limite di connessioni del server).
+        while activeCount + cancelRequested.count < maxConcurrent {
+            let next = items.indices
+                .filter { items[$0].state == .queued }
+                .min { (items[$0].queuedAt ?? items[$0].addedAt) < (items[$1].queuedAt ?? items[$1].addedAt) }
+            guard let i = next else { break }
+            changed = true
+            guard availableBytes() > minFreeBytes else {
+                items[i].state = .failed
+                items[i].errorMessage = "Spazio insufficiente (liberi \(formatBytes(availableBytes())))"
+                continue
+            }
+            items[i].state = .downloading
+            items[i].errorMessage = nil
+            items[i].wifiOnly = wifiOnly
+            let name = items[i].fileName
+            launchTask(fileName: name, remoteURL: items[i].remoteURL, resumeData: loadResumeData(fileName: name))
+        }
+        if changed { save() }
     }
 
     // MARK: Avvio task
 
     private func launchTask(fileName: String, remoteURL: URL, resumeData: Data?) {
+        let session = currentSession
         let task: URLSessionDownloadTask
         if let data = resumeData, !data.isEmpty {
             task = session.downloadTask(withResumeData: data)
         } else {
+            // Il vincolo di rete lo decide solo la sessione (wifiSession / cellularSession):
+            // se lo mettessimo anche sulla richiesta finirebbe nel resume data e resterebbe
+            // anche riprendendo con "Solo Wi-Fi" disattivato.
             task = session.downloadTask(with: remoteURL)
         }
         // Tutto ciò che al delegato serve per calcolare la destinazione del file.
@@ -231,13 +402,51 @@ final class DownloadManager: NSObject, ObservableObject {
         task.resume()
     }
 
+    /// Solo Wi-Fi spento: i task partiti "solo Wi-Fi" e fermi (niente Wi-Fi) tornano
+    /// in coda e ripartono sulla sessione cellulare; liberano subito i posti.
+    private func requeueWiFiOnlyTasks() {
+        let stalled = !networkOnline || networkExpensive
+        let names = Set(items.filter { $0.state == .downloading && $0.wifiOnly == true
+                                       && (stalled || $0.receivedBytes == 0) }.map { $0.fileName })
+        guard !names.isEmpty else { return }
+        requeueRequested.formUnion(names)
+        allDownloadTasks { downloads in
+            let found = Set(downloads.compactMap { $0.taskDescription }).intersection(names)
+            // Nessun resume data: la richiesta salvata porterebbe ancora il divieto di cellulare.
+            for t in downloads where names.contains(t.taskDescription ?? "") { t.cancel() }
+            Task { @MainActor in
+                for n in names.subtracting(found) { self.finishRequeue(fileName: n) }
+            }
+        }
+    }
+
+    private func finishRequeue(fileName: String) {
+        requeueRequested.remove(fileName)
+        removeResumeData(fileName: fileName)
+        guard let i = idx(fileName: fileName), items[i].state == .downloading else { return }
+        items[i].state = .queued
+        items[i].receivedBytes = 0; items[i].fractionCompleted = 0
+        save(); pumpQueue()
+    }
+
+    /// Tutti i task di download vivi, di entrambe le sessioni. Il completion gira
+    /// su un thread di background.
+    private func allDownloadTasks(_ completion: @escaping ([URLSessionDownloadTask]) -> Void) {
+        let a = cellularSession, b = wifiSession
+        a.getTasksWithCompletionHandler { _, _, first in
+            b.getTasksWithCompletionHandler { _, _, second in
+                completion(first + second)
+            }
+        }
+    }
+
     // MARK: Riconciliazione all'avvio
 
     /// All'avvio alcuni task potrebbero essere ancora vivi (scaricati in background):
     /// quelli che non lo sono più e risultavano "in corso" vengono messi in pausa
-    /// (se c'è il resume data) o segnati come interrotti.
+    /// (se c'è il resume data) o segnati come interrotti. Poi parte la coda.
     private func reconcileTasks() {
-        session.getTasksWithCompletionHandler { _, _, downloads in
+        allDownloadTasks { downloads in
             let live = Set(downloads.compactMap { $0.taskDescription })
             Task { @MainActor in self.reconcile(live: live) }
         }
@@ -256,6 +465,8 @@ final class DownloadManager: NSObject, ObservableObject {
             changed = true
         }
         if changed { save() }
+        reconciled = true
+        pumpQueue()
     }
 
     // MARK: Mutazioni sul main actor (chiamate dai callback)
@@ -266,8 +477,11 @@ final class DownloadManager: NSObject, ObservableObject {
             try? FileManager.default.removeItem(at: DownloadPaths.filesDir.appendingPathComponent(fileName))
             cancelRequested.remove(fileName)
             pauseRequested.remove(fileName)
+            requeueRequested.remove(fileName)
+            pumpQueue()
             return
         }
+        requeueRequested.remove(fileName)
         items[i].state = .completed
         items[i].fractionCompleted = 1
         let size = fileSize(items[i].fileURL)
@@ -276,13 +490,19 @@ final class DownloadManager: NSObject, ObservableObject {
         pauseRequested.remove(fileName)
         removeResumeData(fileName: fileName)
         save()
+        pumpQueue()
     }
 
     private func markFailed(fileName: String, message: String) {
-        guard let i = idx(fileName: fileName) else { return }
+        requeueRequested.remove(fileName)
+        guard let i = idx(fileName: fileName) else {
+            if cancelRequested.remove(fileName) != nil { pumpQueue() }
+            return
+        }
         items[i].state = .failed
         items[i].errorMessage = message
         save()
+        pumpQueue()
     }
 
     private func markPaused(fileName: String) {
@@ -290,6 +510,7 @@ final class DownloadManager: NSObject, ObservableObject {
         items[i].state = .paused
         pauseRequested.remove(fileName)
         save()
+        pumpQueue()
     }
 
     private func updateProgress(fileName: String, received: Int64, total: Int64, fraction: Double) {
@@ -312,7 +533,9 @@ final class DownloadManager: NSObject, ObservableObject {
     private func handleCompletion(fileName: String, cancelled: Bool, resumeData: Data?, message: String) {
         if cancelled {
             // Eliminazione chiesta dall'utente: l'elemento è già fuori dal modello.
-            if cancelRequested.remove(fileName) != nil { pauseRequested.remove(fileName); return }
+            if cancelRequested.remove(fileName) != nil { pauseRequested.remove(fileName); pumpQueue(); return }
+            // Solo Wi-Fi spento: riparte da capo sulla sessione cellulare.
+            if requeueRequested.contains(fileName) { pauseRequested.remove(fileName); finishRequeue(fileName: fileName); return }
             guard let i = idx(fileName: fileName) else { pauseRequested.remove(fileName); return }
             // Pausa, oppure annullamento da parte di iOS (app chiusa dal multitasking,
             // poche risorse...): conserva i dati per riprendere da dove era arrivato.
@@ -326,6 +549,7 @@ final class DownloadManager: NSObject, ObservableObject {
                 items[i].errorMessage = "Interrotto: tocca ↻ per riprovare"
             }
             save()
+            pumpQueue()
             return
         }
         // Errore reale: conserva eventuali dati di ripresa per riprovare.
@@ -333,14 +557,60 @@ final class DownloadManager: NSObject, ObservableObject {
         markFailed(fileName: fileName, message: message)
     }
 
+    // MARK: Rete
+
+    private func startNetworkMonitor() {
+        pathMonitor.pathUpdateHandler = { [weak self] path in
+            let online = path.status == .satisfied
+            let expensive = path.isExpensive
+            Task { @MainActor in
+                guard let self else { return }
+                if self.networkOnline != online { self.networkOnline = online }
+                if self.networkExpensive != expensive { self.networkExpensive = expensive }
+            }
+        }
+        pathMonitor.start(queue: DispatchQueue(label: "it.iptvremote.downloads.path"))
+    }
+
     // MARK: Spazio disco
 
-    private func availableBytes() -> Int64 {
+    /// Spazio occupato da download e registrazioni, e spazio libero sul telefono.
+    struct StorageUsage: Equatable {
+        var downloads: Int64
+        var recordings: Int64
+        var free: Int64?        // nil se iOS non lo sa dire
+        var total: Int64 { downloads + recordings }
+    }
+
+    func storageUsage() -> StorageUsage {
+        StorageUsage(downloads: DownloadPaths.folderSize(DownloadPaths.filesDir),
+                     recordings: DownloadPaths.folderSize(DownloadPaths.recordingsDir),
+                     free: freeBytes())
+    }
+
+    /// Spazio libero "per uso importante" (iOS può liberare cache per farlo spazio).
+    func freeBytes() -> Int64? {
         if let v = try? DownloadPaths.filesDir.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
            let cap = v.volumeAvailableCapacityForImportantUsage {
             return cap
         }
-        return .max
+        return nil
+    }
+
+    private func availableBytes() -> Int64 { freeBytes() ?? .max }
+
+    /// Dimensione di un contenuto chiesta al server con una richiesta HEAD (stima per
+    /// "Scarica stagione"). Solo se non ci sono download in corso (non si occupa una
+    /// connessione in più) e se la VPN non è richiesta e spenta. nil se non si sa.
+    func estimateSize(of url: URL) async -> Int64? {
+        guard activeCount == 0, !VPNMonitor.shared.needsGate(for: url) else { return nil }
+        var req = URLRequest(url: url, timeoutInterval: 8)
+        req.httpMethod = "HEAD"
+        guard let result = try? await URLSession.shared.data(for: req),
+              let http = result.1 as? HTTPURLResponse, (200...299).contains(http.statusCode) else { return nil }
+        if let mime = http.mimeType?.lowercased(), mime.hasPrefix("text/") || mime.contains("json") { return nil }
+        let len = http.expectedContentLength
+        return len > 1_000_000 ? len : nil
     }
 
     private func fileSize(_ url: URL) -> Int64 {
@@ -456,13 +726,14 @@ extension DownloadManager: URLSessionDownloadDelegate {
         }
     }
 
-    /// Tutti gli eventi in background sono stati consegnati: chiama il completion
-    /// handler che iOS ci aveva dato, così il sistema sa che abbiamo finito.
+    /// Tutti gli eventi in background di UNA sessione sono stati consegnati: chiama
+    /// uno dei completion handler che iOS ci aveva dato (uno per sessione risvegliata),
+    /// così il sistema sa che abbiamo finito.
     nonisolated func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
         Task { @MainActor in
-            let handler = self.backgroundCompletionHandler
-            self.backgroundCompletionHandler = nil
-            handler?()
+            guard !self.pendingBackgroundHandlers.isEmpty else { return }
+            let handler = self.pendingBackgroundHandlers.removeFirst()
+            handler()
         }
     }
 }

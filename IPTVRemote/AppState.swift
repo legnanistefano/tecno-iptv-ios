@@ -515,6 +515,14 @@ final class AppState: ObservableObject {
             .map { (key: $0.key, meta: $0.value) }
     }
 
+    /// Film/episodio guardato fino in fondo (o quasi): a fine visione il player
+    /// azzera la ripresa lasciando la durata. Serve a "Elimina tutti i guardati".
+    func isWatched(_ id: String) -> Bool {
+        guard let m = resumeMeta[id], m.duration > 0 else { return false }
+        let pos = resume[id] ?? 0
+        return pos < 5 ? m.seconds <= 0 : pos >= m.duration * 0.95
+    }
+
     private func scheduleResumeSave() {
         guard resumeSaveTask == nil else { return }
         resumeSaveTask = Task { [weak self] in

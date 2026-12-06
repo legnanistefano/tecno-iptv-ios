@@ -186,6 +186,9 @@ struct PlayerView: View {
         // Tocco su un promemoria: chiudi questo player (aperto da qualunque scheda),
         // Live TV deve poter presentare il canale richiesto.
         .onReceive(app.$pendingLiveStreamID) { id in if id != nil { dismiss() } }
+        // Link tecno://tab/… o ricerca (widget, Siri): chiudi il player, la scheda richiesta deve vedersi.
+        .onReceive(app.$pendingTab) { t in if t != nil { dismiss() } }
+        .onReceive(app.$pendingSearch) { q in if q != nil { dismiss() } }
         .onChange(of: vlc.playing) { _ in updateNowPlaying() }
         .onChange(of: scenePhase) { phase in
             // Schermo bloccato / app in background: l'audio continua (sessione .playback),

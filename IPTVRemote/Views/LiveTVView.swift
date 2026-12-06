@@ -426,6 +426,9 @@ struct ChannelSheet: View {
             .onAppear { reminders.pruneExpired() }
             // Tocco su un promemoria: chiudi la scheda (anche se aperta da Cerca o dalla Guida TV).
             .onReceive(app.$pendingLiveStreamID) { id in if id != nil { dismiss() } }
+            // Link tecno://tab/… o ricerca (widget, Siri): chiudi la scheda (e il suo player).
+            .onReceive(app.$pendingTab) { t in if t != nil { dismiss() } }
+            .onReceive(app.$pendingSearch) { q in if q != nil { dismiss() } }
             .reminderDeniedAlert($reminderDenied)
             .fullScreenCover(item: $playURL) { url in
                 PlayerView(url: url, title: playTitle, live: !playingCatchup)

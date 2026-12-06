@@ -108,10 +108,12 @@ enum DeepLinkRouter {
         guard !candidates.isEmpty else { return nil }
         // "lastLiveChannel" vale per tutti gli account: si preferisce un canale
         // che esiste davvero nella lista attiva (copia in memoria o salvata).
-        if let items = (try? await app.live())?.items, !items.isEmpty {
-            let ids = Set(items.map { $0.streamId })
-            if let hit = candidates.first(where: { ids.contains($0) }) { return hit }
-            return nil
+        if let r = try? await app.live(), !r.items.isEmpty {
+            // Mai un canale bloccato dal controllo genitori (lo sblocco non sopravvive al riavvio):
+            // si passa al primo dei recenti ancora permesso.
+            let blocked = app.hiddenCategoryIDs(r.cats)
+            let ids = Set(r.items.filter { !blocked.contains($0.categoryId ?? "") }.map { $0.streamId })
+            return candidates.first(where: { ids.contains($0) })
         }
         return candidates.first
     }

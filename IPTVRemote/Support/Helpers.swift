@@ -178,6 +178,9 @@ struct SettingsToolbar: ViewModifier {
             }
             // Tocco su un promemoria: chiudi le Impostazioni, Live TV deve poter aprire il player.
             .onReceive(app.$pendingLiveStreamID) { id in if id != nil { show = false } }
+            // Link tecno://tab/… o ricerca (widget, Siri): chiudi, la scheda richiesta deve vedersi.
+            .onReceive(app.$pendingTab) { t in if t != nil { show = false } }
+            .onReceive(app.$pendingSearch) { q in if q != nil { show = false } }
     }
 }
 

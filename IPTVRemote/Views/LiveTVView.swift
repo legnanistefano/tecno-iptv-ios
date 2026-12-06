@@ -110,6 +110,7 @@ struct LiveTVView: View {
             .fullScreenCover(isPresented: $showMultiView) {
                 MultiViewScreen(channels: allVisible, categoryChannels: filtered)
                     .environmentObject(app)
+            }
             .navigationDestination(isPresented: $guideFromLink) {
                 GuideView(channels: filtered) { ch in play(ch) }
                     .onAppear { guideOpen = true }

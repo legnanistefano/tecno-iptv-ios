@@ -51,7 +51,7 @@ final class WatchBridge: NSObject, ObservableObject {
         app.$favorites.dropFirst().map { _ in () }
             .merge(with: app.$recentChannelIDs.dropFirst().map { _ in () })
             .merge(with: PlayerRemote.shared.objectWillChange.map { _ in () })
-            .sink { [weak self] in self?.scheduleContextPush() }
+            .sink { [weak self] _ in self?.scheduleContextPush() }
             .store(in: &cancellables)
     }
 

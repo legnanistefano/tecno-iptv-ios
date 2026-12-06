@@ -134,11 +134,13 @@ jobs:
       - name: Build archivio (senza firma)
         run: |
           set -eo pipefail
+          # NB: niente "-sdk iphoneos": forzerebbe quell'SDK anche sulla Watch app
+          # incorporata (che va compilata con l'SDK watchOS). Basta il destination iOS,
+          # xcodebuild sceglie l'SDK giusto per ogni target (iphoneos app, watchos Watch).
           xcodebuild \
             -project IPTVRemote.xcodeproj \
             -scheme IPTVRemote \
             -configuration Release \
-            -sdk iphoneos \
             -destination 'generic/platform=iOS' \
             -archivePath build/IPTVRemote.xcarchive \
             archive \

@@ -25,6 +25,9 @@ struct IPTVRemoteApp: App {
                 .environmentObject(downloads)
                 .environmentObject(vpn)
                 .preferredColorScheme(.dark)
+                // Telecomando su Apple Watch (WatchConnectivity): manda preferiti/recenti
+                // e stato, riceve i comandi. Nessun effetto se non c'è un Watch abbinato.
+                .onAppear { WatchBridge.shared.start(app: app) }
                 // tecno://vpn: ritorno dal Comando Rapido "Attiva VPN" → ricontrolla la VPN.
                 // Gli altri link tecno:// (widget, Siri, Comandi Rapidi): canali, schede,
                 // guida e ricerca (vedi DeepLinkRouter).

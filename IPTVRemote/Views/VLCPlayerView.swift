@@ -94,6 +94,12 @@ final class VLCController: NSObject, ObservableObject {
     /// Registrazione della diretta in corso.
     @Published private(set) var recording = false
 
+    // Pausa della diretta (differita).
+    /// L'utente ha messo in pausa la diretta: il flusso resta aperto, niente riconnessioni.
+    @Published private(set) var livePaused = false
+    /// Secondi accumulati dietro la diretta nelle pause già riprese (esclusa quella in corso).
+    @Published private(set) var behindLive: TimeInterval = 0
+
     /// (secondi trascorsi, durata) per salvare la ripresa visione (solo on-demand).
     var onTick: ((Double, Double) -> Void)?
     /// Fine VERA di un contenuto on-demand (non le interruzioni che fanno riconnettere).
@@ -103,6 +109,11 @@ final class VLCController: NSObject, ObservableObject {
     var onRecordingStopped: ((String?) -> Void)?
     /// Chiave di ripresa del contenuto attuale (cambia passando all'episodio successivo).
     var resumeKey: String?
+    /// Diretta in differita persa (il server ha chiuso la connessione durante la pausa,
+    /// o il flusso non riparte): riceve i secondi di ritardo da recuperare. Chi la imposta
+    /// sceglie se riprendere dall'archivio (catchup) o tornare alla diretta; se è nil
+    /// il controller torna da solo alla diretta.
+    var onTimeshiftLost: ((TimeInterval) -> Void)?
 
     private var startMs: Int32 = 0
     private var didResume = false
@@ -120,6 +131,12 @@ final class VLCController: NSObject, ObservableObject {
     private var recordingCompletion: ((String?) -> Void)?
     private var inBackground = false
     private var savedVideoTrack: Int32?   // traccia video spenta mentre l'app è in background
+    private var pauseStarted: Date?       // inizio della pausa della diretta in corso
+    private var droppedWhilePaused = false // il flusso è caduto (o è stato chiuso) durante la pausa
+    private var resumedAt: Date?          // ripresa dopo una pausa della diretta
+    private var lastProgressAt = Date.distantPast // ultimo avanzamento del tempo segnalato da VLC
+    private var resumeWatch: DispatchWorkItem?
+    private var fadeToken = 0             // dissolvenza del volume in corso (timer di spegnimento)
 
     private static var savedSubtitleSize: SubtitleSize {
         SubtitleSize(rawValue: UserDefaults.standard.integer(forKey: "subtitleScale")) ?? .normal
@@ -152,12 +169,14 @@ final class VLCController: NSObject, ObservableObject {
         buffering = true
         endedFired = false
         savedVideoTrack = nil
+        resetTimeshift()
         player.media = makeMedia(url: url, live: live)
     }
 
     /// Cambio canale (zapping) o episodio: riusa lo stesso player, niente schermo nero lungo.
-    /// Velocità e ritardi tornano ai valori normali (nuovo contenuto).
-    func switchTo(url: URL, live: Bool, startSeconds: Double = 0) {
+    /// Velocità e ritardi tornano ai valori normali (nuovo contenuto), salvo `resetTuning: false`
+    /// (stesso canale riaperto: ritorno alla diretta o passaggio all'archivio).
+    func switchTo(url: URL, live: Bool, startSeconds: Double = 0, resetTuning reset: Bool = true) {
         retryWork?.cancel(); retryWork = nil
         if recording { interruptRecording() }
         isRestarting = true          // il .stopped qui sotto non è una caduta
@@ -165,7 +184,7 @@ final class VLCController: NSObject, ObservableObject {
         audioTracks = []; subtitleTracks = []
         position = 0; elapsed = "0:00"; remaining = ""
         lastSeconds = 0
-        resetTuning()
+        if reset { resetTuning() }
         configure(url: url, startSeconds: startSeconds, live: live)
         player.play()
     }
@@ -191,6 +210,12 @@ final class VLCController: NSObject, ObservableObject {
             m.addOption(":clock-synchro=0")
             m.addOption(":http-reconnect")
             m.addOption(":adaptive-logic=rate")   // HLS: bitrate sostenibile
+            // Differita di libVLC 3 (es_out timeshift): quando la sorgente non si può
+            // mettere in pausa (UDP/RTP delle liste M3U…) VLC continua a leggere e salva
+            // il flusso in file temporanei qui, così la pausa riprende dallo stesso punto.
+            // I flussi HTTP invece si mettono in pausa smettendo di leggere: il server
+            // trattiene i dati finché non chiude la connessione (gestito in resumeLive).
+            m.addOption(":input-timeshift-path=\(NSTemporaryDirectory())")
         } else {
             m.addOption(":network-caching=5000")  // VOD: buffer ampio, seek fluido
             m.addOption(":file-caching=5000")
@@ -206,9 +231,19 @@ final class VLCController: NSObject, ObservableObject {
         player.drawable = view
         videoView = view
     }
-    func play() { player.play() }
-    func pause() { player.pause() }
-    func toggle() { player.isPlaying ? player.pause() : player.play() }
+    /// Play/pausa: sulla diretta la pausa è una differita (riprende dallo stesso punto).
+    func play() {
+        if isLive && livePaused { resumeLive(); return }
+        player.play()
+    }
+    func pause() {
+        if isLive { pauseLive(); return }
+        player.pause()
+    }
+    func toggle() {
+        if isLive && livePaused { resumeLive(); return }
+        player.isPlaying ? pause() : play()
+    }
 
     /// Stop "pulito" voluto dall'utente: niente riconnessioni dopo.
     func stop() {
@@ -216,6 +251,7 @@ final class VLCController: NSObject, ObservableObject {
         retryWork?.cancel(); retryWork = nil
         retryScheduled = false
         reconnecting = false
+        resumeWatch?.cancel(); resumeWatch = nil
         if recording { interruptRecording() }
         player.stop()
     }
@@ -243,6 +279,24 @@ final class VLCController: NSObject, ObservableObject {
     private func handlePossibleDrop() {
         // Il flusso è caduto: la registrazione in corso si chiude qui (file salvato).
         if recording { interruptRecording() }
+        // Diretta in pausa: nessuna riconnessione (riaprirebbe il canale in diretta).
+        if livePaused {
+            droppedWhilePaused = true
+            buffering = false
+            return
+        }
+        // Caduta mentre si guarda in differita: riconnettersi porterebbe alla diretta
+        // senza dirlo. Decide chi guarda (archivio del canale o diretta con avviso).
+        if isLive, behindLive > 0, !userStopped {
+            let behind = behindLive
+            resumeWatch?.cancel(); resumeWatch = nil
+            behindLive = 0            // riconnettendosi si torna comunque alla diretta
+            if let lost = onTimeshiftLost {
+                reconnecting = false
+                lost(behind)
+                return
+            }
+        }
         guard !userStopped, !retryScheduled, let url = sourceURL else { return }
         guard retryCount < maxRetries else {
             reconnecting = false
@@ -272,6 +326,123 @@ final class VLCController: NSObject, ObservableObject {
         retryWork?.cancel()
         retryWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    // MARK: - pausa della diretta (differita)
+
+    /// Secondi dietro la diretta in questo istante (pausa in corso compresa).
+    func secondsBehindLive(at now: Date = Date()) -> TimeInterval {
+        guard isLive else { return 0 }
+        var b = behindLive
+        if let p = pauseStarted { b += max(0, now.timeIntervalSince(p)) }
+        return b
+    }
+
+    /// Pausa della diretta. libVLC 3 (`libvlc_media_player_set_pause`) mette in pausa
+    /// l'input se può (`canPause`), altrimenti lo FERMA: in quel caso lo chiudiamo noi
+    /// e alla ripresa si recupera dall'archivio o si torna alla diretta.
+    private func pauseLive() {
+        guard !livePaused, !userStopped, player.media != nil else { return }
+        resumeWatch?.cancel(); resumeWatch = nil
+        livePaused = true
+        pauseStarted = Date()
+        if retryScheduled || reconnecting || failed {
+            // Il flusso era già giù: non riaprirlo in pausa.
+            retryWork?.cancel(); retryWork = nil
+            retryScheduled = false
+            reconnecting = false
+            failed = false
+            buffering = false
+            droppedWhilePaused = true
+            return
+        }
+        if player.canPause {
+            player.pause()
+        } else {
+            droppedWhilePaused = true
+            buffering = false
+            player.stop()
+        }
+    }
+
+    /// Ripresa dopo la pausa: dallo stesso punto se il flusso è ancora aperto.
+    private func resumeLive() {
+        guard livePaused else { player.play(); return }
+        if let p = pauseStarted { behindLive += max(0, Date().timeIntervalSince(p)) }
+        pauseStarted = nil
+        livePaused = false
+        if droppedWhilePaused || player.media == nil {
+            droppedWhilePaused = false
+            timeshiftLost()
+            return
+        }
+        resumedAt = Date()
+        player.play()
+        // Se entro 10 s il tempo non riparte, il server ha chiuso la connessione
+        // durante la pausa senza che VLC se ne accorgesse.
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, let r = self.resumedAt else { return }
+            self.resumeWatch = nil
+            guard self.isLive, !self.livePaused, !self.userStopped, self.behindLive > 0,
+                  self.lastProgressAt < r else { return }
+            self.timeshiftLost()
+        }
+        resumeWatch?.cancel()
+        resumeWatch = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10, execute: work)
+    }
+
+    /// La differita non si può riprendere: decide chi guarda, altrimenti torna alla diretta.
+    private func timeshiftLost() {
+        resumeWatch?.cancel(); resumeWatch = nil
+        retryWork?.cancel(); retryWork = nil
+        retryScheduled = false
+        let behind = behindLive
+        if let lost = onTimeshiftLost {
+            lost(behind)
+        } else {
+            retryNow()      // riapre la diretta (configure azzera la differita)
+        }
+    }
+
+    private func resetTimeshift() {
+        livePaused = false
+        behindLive = 0
+        pauseStarted = nil
+        droppedWhilePaused = false
+        resumedAt = nil
+        resumeWatch?.cancel(); resumeWatch = nil
+    }
+
+    // MARK: - dissolvenza (timer di spegnimento)
+
+    /// Abbassa il volume di VLC fino a zero in `seconds` secondi, poi chiama `completion`
+    /// (subito se non sta suonando). Il volume di sistema non viene toccato.
+    func fadeOut(seconds: Double = 5, completion: @escaping () -> Void) {
+        fadeToken += 1
+        let token = fadeToken
+        guard player.isPlaying, let audio = player.audio as VLCAudio? else {
+            completion()
+            return
+        }
+        let startVolume = audio.volume > 0 ? audio.volume : 100
+        let steps = 25
+        for i in 1...steps {
+            DispatchQueue.main.asyncAfter(deadline: .now() + seconds * Double(i) / Double(steps)) { [weak self] in
+                guard let self, self.fadeToken == token else { return }
+                if let a = self.player.audio as VLCAudio? {
+                    a.volume = Int32(Double(startVolume) * Double(steps - i) / Double(steps))
+                }
+            }
+        }
+        // Fuori dal controllo di `self`: la chiusura arriva anche se il player sparisce prima.
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds + 0.05) { completion() }
+    }
+
+    /// Volume di VLC al valore normale (dopo una dissolvenza).
+    func restoreVolume() {
+        fadeToken += 1
+        if let a = player.audio as VLCAudio? { a.volume = 100 }
     }
 
     // MARK: - formato video
@@ -569,13 +740,22 @@ extension VLCController: VLCMediaPlayerDelegate {
             switch state {
             case .opening, .buffering:
                 self.isRestarting = false
-                if !self.player.isPlaying { self.buffering = true }
+                // In pausa (differita) niente rotella: il pulsante play deve restare visibile.
+                if !self.player.isPlaying && !self.livePaused { self.buffering = true }
             case .error:
                 self.buffering = false
                 if !self.userStopped { self.handlePossibleDrop() }
             case .stopped, .ended:
                 if self.isRestarting { self.isRestarting = false; break }
                 if self.userStopped { break }
+                // Diretta in pausa: il server ha chiuso. Niente riconnessione ora,
+                // se ne occupa la ripresa (archivio o ritorno alla diretta).
+                if self.livePaused {
+                    self.droppedWhilePaused = true
+                    self.buffering = false
+                    if self.recording { self.interruptRecording() }
+                    break
+                }
                 // Diretta caduta -> riaggancia. VOD: è la fine vera solo se siamo
                 // negli ultimi 30 s; prima è una connessione interrotta -> riprende da lì.
                 let dur = self.durationSeconds
@@ -626,6 +806,7 @@ extension VLCController: VLCMediaPlayerDelegate {
             self.remaining = self.player.remainingTime?.stringValue ?? ""
             self.seekable = self.player.isSeekable
             self.lastSeconds = self.currentSeconds
+            self.lastProgressAt = Date()
             if !self.isLive, self.retryCount > 0, self.currentSeconds > Double(self.startMs) / 1000 + 30 {
                 self.retryCount = 0
             }

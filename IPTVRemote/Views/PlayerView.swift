@@ -28,9 +28,12 @@ struct EpisodeQueueItem: Identifiable {
 /// - On-demand (`resumeKey`): barra di avanzamento, ±10 s con doppio tocco ai lati,
 ///   salvataggio e ripresa della posizione; con `episodes` passa all'episodio
 ///   successivo (conto alla rovescia di 10 s a fine puntata).
+/// - Diretta in pausa (differita): riprende dallo stesso punto, bollino "IN DIFFERITA",
+///   "Torna alla diretta"; sui canali con archivio anche −5/−15 min (catchup).
 /// - Sempre: tracce audio/sottotitoli, formato video (Adatta/Riempi/16:9/4:3/1:1),
 ///   velocità e sincronia, info flusso, luminosità (scorri a sinistra) e volume
-///   (scorri a destra), rotazione, comandi sulla schermata di blocco, controllo VPN.
+///   (scorri a destra), rotazione, comandi sulla schermata di blocco, controllo VPN,
+///   Picture in Picture (lettore di sistema) e timer di spegnimento.
 struct PlayerView: View {
     let url: URL
     let title: String
@@ -94,7 +97,25 @@ struct PlayerView: View {
     @State private var showInfo = false
     @State private var info: StreamInfo?
 
+    // Picture in Picture (lettore di sistema)
+    @State private var pipLaunch: AirPlayLaunch?
+
+    // Differita dall'archivio (catchup): istante reale da cui parte il file d'archivio.
+    @State private var archiveStart: Date?
+    @State private var archiveTask: Task<Void, Never>?
+
+    // Timer di spegnimento
+    @State private var sleepTimer: SleepTimer?
+    @State private var sleepChoice: Int?            // minuti scelti, -1 = fine programma
+    @State private var sleepFading = false
+
     private struct AirPlayLaunch: Equatable { let url: URL; let start: Double }
+
+    private enum SleepTimer: Equatable {
+        case at(Date)               // 15 / 30 / 60 / 90 minuti
+        case programEnd(Date)       // diretta: fine del programma (orario di messa in onda)
+        case contentEnd(Date)       // on demand: fine del film/episodio (stima aggiornata ogni secondo)
+    }
 
     private enum DragAxis { case horizontal, brightness, volume }
     private struct HUD: Equatable { let icon: String; let value: Float }
@@ -104,6 +125,17 @@ struct PlayerView: View {
     private var canGoBack: Bool {
         guard canZap, let p = previousIndex else { return false }
         return p < channels.count
+    }
+    /// AirPlay o Picture in Picture aperti (VLC fermo).
+    private var inSystemPlayer: Bool { airPlay != nil || pipLaunch != nil }
+    /// Il canale attuale ha l'archivio (catchup Xtream).
+    private var canCatchup: Bool {
+        guard live, !app.isM3U, app.client != nil, index < channels.count else { return false }
+        return channels[index].tvArchive
+    }
+    /// Si sta guardando la diretta in ritardo (pausa, differita o archivio).
+    private var isTimeshifted: Bool {
+        live && (archiveStart != nil || vlc.livePaused || vlc.behindLive > 0)
     }
 
     var body: some View {
@@ -120,7 +152,7 @@ struct PlayerView: View {
                 if let hud { hudView(hud) }
                 if seekFlash != 0 { seekFlashView(geo) }
                 if let toast { toastView(toast) }
-                if showInfo, let info { infoPanel(info) }
+                topLeadingOverlay
                 if let start = recStart { recBadge(start) }
 
                 if showControls {
@@ -134,18 +166,14 @@ struct PlayerView: View {
                 }
                 if let a = airPlay {
                     AirPlayPlayerView(url: a.url, title: currentTitle, startSeconds: a.start) { secs in
-                        airPlay = nil
-                        // Torna al lettore VLC sull'iPhone: in diretta sul canale mostrato,
-                        // nei film dal punto raggiunto (o da prima, se AirPlay non è partito).
-                        if live, index < channels.count, let u = app.client?.playbackURL(live: channels[index]) {
-                            vlc.switchTo(url: u, live: true)
-                            UserDefaults.standard.set(channels[index].streamId, forKey: "lastLiveChannel")
-                            commitChannel(index)
-                        } else {
-                            vlc.retryNow(at: live ? nil : (secs > 5 ? secs : a.start))
-                        }
-                        // AVPlayerViewController ha lasciato "In riproduzione": torna a VLC.
-                        registerRemote()
+                        returnFromSystemPlayer(secs, start: a.start)
+                    }
+                    .transition(.opacity)
+                    .zIndex(10)
+                }
+                if let p = pipLaunch {
+                    PiPPlayerView(url: p.url, title: currentTitle, live: live, startSeconds: p.start) { secs in
+                        returnFromSystemPlayer(secs, start: p.start)
                     }
                     .transition(.opacity)
                     .zIndex(10)
@@ -187,6 +215,7 @@ struct PlayerView: View {
         // Live TV deve poter presentare il canale richiesto.
         .onReceive(app.$pendingLiveStreamID) { id in if id != nil { dismiss() } }
         .onChange(of: vlc.playing) { _ in updateNowPlaying() }
+        .onChange(of: vlc.livePaused) { _ in updateNowPlaying() }
         .onChange(of: scenePhase) { phase in
             // Schermo bloccato / app in background: l'audio continua (sessione .playback),
             // la decodifica video si spegne finché non si torna nell'app.
@@ -276,7 +305,12 @@ struct PlayerView: View {
                 HStack(spacing: 12) {
                     Button { vlc.retryNow() } label: { Label("Riprova", systemImage: "arrow.clockwise") }
                         .buttonStyle(.borderedProminent)
-                    if canZap {
+                    if isTimeshifted {
+                        Button { returnToLive() } label: {
+                            Label("Torna alla diretta", systemImage: "dot.radiowaves.left.and.right")
+                        }
+                        .buttonStyle(.bordered)
+                    } else if canZap {
                         Button { zap(1) } label: { Label("Canale successivo", systemImage: "forward.end.fill") }
                             .buttonStyle(.bordered)
                     }
@@ -354,10 +388,47 @@ struct PlayerView: View {
         .padding(10)
         .background(Color.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 10))
         .frame(maxWidth: 300, alignment: .leading)
+    }
+
+    /// In alto a sinistra: bollino "IN DIFFERITA", timer di spegnimento, info flusso.
+    private var topLeadingOverlay: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if isTimeshifted && !inSystemPlayer { timeshiftBadge }
+            if sleepTimer != nil { sleepBadge }
+            if showInfo, let info { infoPanel(info) }
+        }
         .padding(.top, 56)
         .padding(.leading, 12)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .allowsHitTesting(false)
+    }
+
+    /// Bollino arancione "IN DIFFERITA −mm:ss" (ritardo rispetto alla diretta).
+    private var timeshiftBadge: some View {
+        TimelineView(.periodic(from: Date(), by: 1)) { ctx in
+            HStack(spacing: 6) {
+                Image(systemName: vlc.livePaused ? "pause.fill" : "clock.arrow.circlepath")
+                Text("IN DIFFERITA −\(Self.clock(behindLive(at: ctx.date)))")
+            }
+            .font(.caption.weight(.bold).monospacedDigit())
+            .foregroundStyle(.black)
+            .padding(.horizontal, 10).padding(.vertical, 5)
+            .background(Color.orange, in: Capsule())
+        }
+    }
+
+    /// Lunetta del timer di spegnimento con il tempo che manca.
+    private var sleepBadge: some View {
+        TimelineView(.periodic(from: Date(), by: 1)) { ctx in
+            HStack(spacing: 5) {
+                Image(systemName: "moon.zzz.fill")
+                Text(Self.clock(sleepRemaining(at: ctx.date)))
+            }
+            .font(.caption2.weight(.semibold).monospacedDigit())
+            .foregroundStyle(.white)
+            .padding(.horizontal, 8).padding(.vertical, 4)
+            .background(Color.black.opacity(0.55), in: Capsule())
+        }
     }
 
     private func infoLine(_ label: String, _ value: String) -> some View {
@@ -459,7 +530,7 @@ struct PlayerView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(currentTitle).font(.headline).lineLimit(1)
                 if let p = nowOnAir {
-                    Text("Ora: \(p.title) · \(Fmt.clock(p.start))–\(Fmt.clock(p.stop))")
+                    Text("\(isTimeshifted ? "In differita" : "Ora"): \(p.title) · \(Fmt.clock(p.start))–\(Fmt.clock(p.stop))")
                         .font(.caption2).foregroundStyle(.white.opacity(0.75)).lineLimit(1)
                 } else if canZap {
                     Text("Canale \(index + 1) di \(channels.count)")
@@ -495,6 +566,10 @@ struct PlayerView: View {
                         Label("Info flusso", systemImage: "info.circle")
                     }
                 }
+                Button { startPiP() } label: {
+                    Label("Picture in Picture", systemImage: "pip.enter")
+                }
+                sleepMenu
                 Section("Formato video") {
                     ForEach(VideoFit.allCases, id: \.self) { f in
                         Button {
@@ -589,17 +664,65 @@ struct PlayerView: View {
                     .foregroundStyle(.white.opacity(0.8)).allowsHitTesting(false)
             }
         } else {
-            HStack(spacing: 6) {
-                Circle().fill(.red).frame(width: 8, height: 8)
-                Text("DIRETTA").font(.caption2).bold()
-                Spacer()
-                if canZap {
+            HStack(spacing: 8) {
+                if isTimeshifted {
+                    pillButton("Torna alla diretta", icon: "dot.radiowaves.left.and.right") {
+                        returnToLive(); scheduleHide()
+                    }
+                } else {
+                    HStack(spacing: 6) {
+                        Circle().fill(.red).frame(width: 8, height: 8)
+                        Text("DIRETTA").font(.caption2).bold()
+                    }
+                    .allowsHitTesting(false)
+                }
+                Spacer(minLength: 4)
+                if canCatchup {
+                    pillButton("−15 min", icon: "gobackward") { rewindArchive(minutes: 15) }
+                    pillButton("−5 min", icon: "gobackward") { rewindArchive(minutes: 5) }
+                } else if canZap && !isTimeshifted {
                     Text("Scorri ← → per cambiare canale")
                         .font(.caption2).foregroundStyle(.white.opacity(0.6))
+                        .allowsHitTesting(false)
                 }
             }
             .foregroundStyle(.white)
-            .allowsHitTesting(false)
+        }
+    }
+
+    /// Pulsantino a capsula della barra in basso (differita / archivio).
+    private func pillButton(_ text: String, icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(text, systemImage: icon)
+                .font(.caption.weight(.semibold))
+                .lineLimit(1)
+                .foregroundStyle(.white)
+                .padding(.horizontal, 10).padding(.vertical, 6)
+                .background(.ultraThinMaterial, in: Capsule())
+        }
+    }
+
+    /// Sottomenu "Timer di spegnimento" (nel menu "…").
+    private var sleepMenu: some View {
+        Menu {
+            Button { setSleep(minutes: nil) } label: {
+                if sleepTimer == nil { Label("Spento", systemImage: "checkmark") } else { Text("Spento") }
+            }
+            ForEach([15, 30, 60, 90], id: \.self) { m in
+                Button { setSleep(minutes: m) } label: {
+                    if sleepChoice == m { Label("\(m) min", systemImage: "checkmark") } else { Text("\(m) min") }
+                }
+            }
+            Button { setSleepAtEnd() } label: {
+                if sleepChoice == -1 { Label("Fine programma", systemImage: "checkmark") } else { Text("Fine programma") }
+            }
+            .disabled(live ? nowOnAir == nil : vlc.durationSeconds <= 0)
+        } label: {
+            if sleepTimer != nil {
+                Label("Timer di spegnimento · \(Self.clock(sleepRemaining(at: Date())))", systemImage: "moon.zzz.fill")
+            } else {
+                Label("Timer di spegnimento", systemImage: "moon.zzz")
+            }
         }
     }
 
@@ -658,39 +781,168 @@ struct PlayerView: View {
     // MARK: - azioni
 
     /// Programma in onda sul canale corrente (dalla guida TV, se scaricata).
+    /// In differita è quello che si sta guardando, non quello in onda adesso.
     private var nowOnAir: EPGProgram? {
         guard live, index < channels.count else { return nil }
-        return app.epg.current(for: channels[index].epgChannelId)
+        return app.epg.current(for: channels[index].epgChannelId, at: Date().addingTimeInterval(-behindLive()))
+    }
+
+    // MARK: - lettore di sistema (AirPlay, Picture in Picture)
+
+    /// URL che il lettore di sistema sa aprire (HLS/MP4), nil se il flusso non è compatibile.
+    private func systemPlayerURL() -> URL? {
+        if live, index < channels.count {
+            // Canale Xtream: versione HLS; canale M3U: il suo indirizzo diretto (se HLS/MP4).
+            return app.client?.castURL(live: channels[index]).flatMap { AirPlayPlayerView.compatibleURL($0) }
+        }
+        return vlc.sourceURL.flatMap { AirPlayPlayerView.compatibleURL($0) }
+    }
+
+    private func showIncompatibleToast() {
+        showToast(live ? "Questo canale non si può trasmettere: solo sull'iPhone"
+                       : "MKV/AVI non si possono trasmettere: solo sull'iPhone")
+    }
+
+    /// Ferma VLC prima di passare al lettore di sistema.
+    private func enterSystemPlayer() {
+        finishRecording()
+        cancelNextEpisode()
+        zapTask?.cancel(); zapTask = nil      // uno zapping in sospeso riaprirebbe VLC dietro il lettore di sistema
+        archiveTask?.cancel(); archiveTask = nil
+        vlc.stop()
+        showControls = false
+        // Il lettore di sistema pubblica da sé "In riproduzione": il servizio si fa da parte.
+        NowPlayingService.shared.deactivate()
     }
 
     /// Passa al lettore di sistema per AirPlay (TV, o schermo dell'auto da fermi).
     private func startAirPlay() {
-        let src: URL?
-        if live, index < channels.count {
-            // Canale Xtream: versione HLS; canale M3U: il suo indirizzo diretto (se HLS/MP4).
-            src = app.client?.castURL(live: channels[index]).flatMap { AirPlayPlayerView.compatibleURL($0) }
-        } else {
-            src = vlc.sourceURL.flatMap { AirPlayPlayerView.compatibleURL($0) }
-        }
-        guard let u = src else {
-            showToast(live ? "Questo canale non si può trasmettere: solo sull'iPhone"
-                           : "MKV/AVI non si possono trasmettere: solo sull'iPhone")
+        guard let u = systemPlayerURL() else { showIncompatibleToast(); return }
+        let pos = live ? 0 : vlc.currentSeconds
+        enterSystemPlayer()
+        airPlay = AirPlayLaunch(url: u, start: pos)
+    }
+
+    /// Picture in Picture: VLC non lo supporta, quindi si passa al lettore di sistema
+    /// (stesse regole di compatibilità di AirPlay) che avvia subito il PiP.
+    private func startPiP() {
+        guard PiPPlayerView.isSupported else {
+            showToast("Picture in Picture non disponibile su questo dispositivo")
             return
         }
+        guard let u = systemPlayerURL() else { showIncompatibleToast(); return }
         let pos = live ? 0 : vlc.currentSeconds
+        enterSystemPlayer()
+        pipLaunch = AirPlayLaunch(url: u, start: pos)
+    }
+
+    /// Chiusura di AirPlay o PiP: torna al lettore VLC sull'iPhone. In diretta sul canale
+    /// mostrato, nei film dal punto raggiunto (o da prima, se il lettore non è partito).
+    private func returnFromSystemPlayer(_ secs: Double, start: Double) {
+        airPlay = nil
+        pipLaunch = nil
+        archiveStart = nil
+        if live, index < channels.count, app.client?.playbackURL(live: channels[index]) != nil {
+            openLive(index)
+        } else {
+            vlc.retryNow(at: live ? nil : (secs > 5 ? secs : start))
+        }
+        // Il lettore di sistema ha lasciato "In riproduzione": torna a VLC.
+        registerRemote()
+    }
+
+    // MARK: - differita (pausa della diretta, archivio)
+
+    /// Secondi dietro la diretta: pausa/differita di VLC oppure posizione nell'archivio.
+    private func behindLive(at now: Date = Date()) -> TimeInterval {
+        guard live else { return 0 }
+        if let a = archiveStart {
+            return max(0, now.timeIntervalSince(a) - vlc.currentSeconds)
+        }
+        return vlc.secondsBehindLive(at: now)
+    }
+
+    /// Apre in diretta il canale `i` della lista (zapping, ritorno alla diretta).
+    private func openLive(_ i: Int, resetTuning: Bool = true) {
+        guard i < channels.count, let u = app.client?.playbackURL(live: channels[i]) else { return }
+        archiveTask?.cancel(); archiveTask = nil
+        archiveStart = nil
+        vlc.switchTo(url: u, live: true, resetTuning: resetTuning)
+        UserDefaults.standard.set(channels[i].streamId, forKey: "lastLiveChannel")
+        commitChannel(i)
+    }
+
+    /// "Torna alla diretta": riapre il canale dal vivo (fine della differita).
+    private func returnToLive(_ message: String? = nil) {
+        archiveTask?.cancel(); archiveTask = nil
+        if index < channels.count, app.client?.playbackURL(live: channels[index]) != nil {
+            openLive(index, resetTuning: false)
+        } else {
+            archiveStart = nil
+            vlc.switchTo(url: url, live: true, resetTuning: false)
+        }
+        if let message { showToast(message) }
+        updateNowPlaying()
+    }
+
+    /// −5 / −15 min rispetto al punto che si sta guardando (archivio del canale).
+    private func rewindArchive(minutes: Int) {
+        let target = Date().addingTimeInterval(-behindLive() - Double(minutes * 60))
+        playArchive(from: target, message: "−\(minutes) min · dall'archivio")
+        scheduleHide()
+    }
+
+    /// Riproduce l'archivio (catchup) del canale da `target` fino ad adesso: a fine file
+    /// si è raggiunta la diretta e si torna dal vivo (handleEnded).
+    private func playArchive(from target: Date, message: String?) {
+        guard canCatchup, let c = app.client else {
+            returnToLive("Archivio non disponibile: di nuovo in diretta")
+            return
+        }
+        let i = index
+        let ch = channels[i]
+        let now = Date()
+        // Almeno un minuto indietro, al massimo quanto conserva l'archivio del canale.
+        let oldest = now.addingTimeInterval(-Double(max(1, ch.tvArchiveDuration)) * 86_400)
+        let when = max(min(target, now.addingTimeInterval(-60)), oldest)
+        // Il catchup Xtream parte al minuto (yyyy-MM-dd:HH-mm): i secondi si recuperano col salto iniziale.
+        let minuteStart = Date(timeIntervalSince1970: floor(when.timeIntervalSince1970 / 60) * 60)
+        let offset = when.timeIntervalSince(minuteStart)
+        let minutes = max(1, Int(ceil(now.timeIntervalSince(minuteStart) / 60)))
         finishRecording()
-        cancelNextEpisode()
-        zapTask?.cancel(); zapTask = nil      // uno zapping in sospeso riaprirebbe VLC dietro AirPlay
-        vlc.stop()
-        showControls = false
-        // AVPlayerViewController pubblica da sé "In riproduzione": il servizio si fa da parte.
-        NowPlayingService.shared.deactivate()
-        airPlay = AirPlayLaunch(url: u, start: pos)
+        zapTask?.cancel(); zapTask = nil
+        archiveTask?.cancel()
+        archiveTask = Task { @MainActor in
+            let u = await c.catchupURL(streamId: ch.streamId, start: minuteStart, durationMinutes: minutes)
+            guard !Task.isCancelled, index == i else { return }
+            archiveTask = nil
+            guard let u else {
+                returnToLive("Archivio non disponibile: di nuovo in diretta")
+                return
+            }
+            archiveStart = minuteStart
+            // On-demand per VLC: la pausa è una pausa vera e le cadute riprendono dal punto raggiunto.
+            vlc.switchTo(url: u, live: false, startSeconds: offset, resetTuning: false)
+            if let message { showToast(message) }
+            updateNowPlaying()
+        }
+    }
+
+    /// La differita di VLC non si può riprendere (il server ha chiuso durante la pausa):
+    /// dall'archivio se il canale lo ha, altrimenti di nuovo in diretta con un avviso.
+    private func timeshiftLost(_ behind: TimeInterval) {
+        guard live, didBegin, !inSystemPlayer else { return }
+        if canCatchup && behind >= 60 {
+            playArchive(from: Date().addingTimeInterval(-behind), message: "Ripresa dall'archivio del canale")
+        } else {
+            returnToLive("Pausa troppo lunga: di nuovo in diretta")
+        }
     }
 
     private func zap(_ delta: Int) {
         guard canZap, delta != 0 else { return }
         finishRecording()
+        archiveTask?.cancel(); archiveTask = nil
         let n = channels.count
         index = ((index + delta) % n + n) % n
         let target = index
@@ -702,10 +954,8 @@ struct PlayerView: View {
         zapTask?.cancel()
         zapTask = Task {
             try? await Task.sleep(nanoseconds: 350_000_000)
-            guard !Task.isCancelled, let u = app.client?.playbackURL(live: ch) else { return }
-            vlc.switchTo(url: u, live: true)
-            UserDefaults.standard.set(ch.streamId, forKey: "lastLiveChannel")
-            commitChannel(target)
+            guard !Task.isCancelled else { return }
+            openLive(target)
         }
         scheduleHide()
     }
@@ -729,12 +979,22 @@ struct PlayerView: View {
 
     /// Fine vera del contenuto on-demand (segnalata da VLC).
     private func handleEnded() {
-        guard !live, didBegin else { return }
+        if live {
+            // L'archivio della differita è finito: si è raggiunta la diretta.
+            if didBegin, archiveStart != nil { returnToLive("Hai raggiunto la diretta") }
+            return
+        }
+        guard didBegin else { return }
         // Visto fino in fondo: niente ripresa a fine titoli la prossima volta.
         if let k = currentResumeKey, vlc.durationSeconds > 0 {
             app.setResume(k, seconds: 0, duration: vlc.durationSeconds)
             app.commitResume()
             currentEnded = true
+        }
+        // Timer "Fine programma": si spegne qui, niente episodio successivo.
+        if case .contentEnd? = sleepTimer {
+            performSleep()
+            return
         }
         if hasNextEpisode {
             // Solo in background (schermo bloccato): niente conto alla rovescia (l'app verrebbe sospesa
@@ -884,13 +1144,14 @@ struct PlayerView: View {
                 if Task.isCancelled { break }
                 if showInfo { info = vlc.streamInfo() }
                 updateNowPlaying()
+                checkSleepTimer()
             }
         }
     }
 
     /// Comandi della schermata di blocco / Centro di Controllo / cuffie.
     private func registerRemote() {
-        guard didBegin, airPlay == nil else { return }
+        guard didBegin, !inSystemPlayer else { return }
         let ctl = vlc
         var c = NowPlayingService.Commands(
             play: { ctl.play() },
@@ -912,13 +1173,118 @@ struct PlayerView: View {
     }
 
     private func updateNowPlaying() {
-        guard didBegin, airPlay == nil, NowPlayingService.shared.isActive else { return }
+        guard didBegin, !inSystemPlayer, NowPlayingService.shared.isActive else { return }
         let logo: String? = (live && index < channels.count) ? channels[index].icon : nil
-        let subtitle: String? = live ? (nowOnAir?.title ?? "Diretta") : nil
+        var subtitle: String? = live ? (nowOnAir?.title ?? "Diretta") : nil
+        if isTimeshifted {
+            // Schermata di blocco: anche lì si vede che non è la diretta.
+            let tag = "In differita −" + Self.clock(behindLive())
+            subtitle = nowOnAir.map { "\(tag) · \($0.title)" } ?? tag
+        }
         NowPlayingService.shared.update(
             title: currentTitle, subtitle: subtitle, live: live,
             elapsed: vlc.currentSeconds, duration: vlc.durationSeconds,
             playing: vlc.playing, rate: vlc.rate, artworkURL: logo)
+    }
+
+    // MARK: - timer di spegnimento
+
+    /// Istante in cui spegnere (nil = timer spento). "Fine programma" in diretta tiene
+    /// conto della differita.
+    private var sleepDeadline: Date? {
+        switch sleepTimer {
+        case .at(let d)?: return d
+        case .programEnd(let stop)?: return stop.addingTimeInterval(behindLive())
+        case .contentEnd(let d)?: return d
+        case nil: return nil
+        }
+    }
+
+    private func sleepRemaining(at now: Date) -> TimeInterval {
+        guard let d = sleepDeadline else { return 0 }
+        return max(0, d.timeIntervalSince(now))
+    }
+
+    /// Fine stimata del film/episodio in VLC (tiene conto della velocità).
+    private func contentEndEstimate() -> Date? {
+        let d = vlc.durationSeconds
+        guard d > 0 else { return nil }
+        let rate = max(Double(vlc.rate), 0.25)
+        return Date().addingTimeInterval(max(0, d - vlc.currentSeconds) / rate)
+    }
+
+    /// 15/30/60/90 minuti, o nil = "Spento".
+    private func setSleep(minutes: Int?) {
+        guard let m = minutes else {
+            if sleepTimer != nil { showToast("Timer di spegnimento disattivato") }
+            sleepTimer = nil
+            sleepChoice = nil
+            return
+        }
+        sleepTimer = .at(Date().addingTimeInterval(Double(m) * 60))
+        sleepChoice = m
+        showToast("Spegnimento tra \(m) min")
+    }
+
+    /// "Fine programma": diretta = fine del programma della guida TV, on demand = fine del contenuto.
+    private func setSleepAtEnd() {
+        if live {
+            guard let p = nowOnAir else {
+                showToast("Guida TV non disponibile per questo canale")
+                return
+            }
+            sleepTimer = .programEnd(p.stop)
+            sleepChoice = -1
+            showToast("Spegnimento a fine programma (\(Fmt.clock(p.stop)))")
+        } else {
+            guard let e = contentEndEstimate() else {
+                showToast("Durata non disponibile")
+                return
+            }
+            sleepTimer = .contentEnd(e)
+            sleepChoice = -1
+            showToast(episodes.isEmpty ? "Spegnimento a fine film" : "Spegnimento a fine episodio")
+        }
+    }
+
+    /// Ogni secondo (anche a schermo bloccato, finché c'è audio): aggiorna la stima e scatta.
+    private func checkSleepTimer() {
+        guard sleepTimer != nil, !sleepFading else { return }
+        if case .contentEnd? = sleepTimer, !inSystemPlayer, vlc.playing, let e = contentEndEstimate() {
+            sleepTimer = .contentEnd(e)
+        }
+        if let d = sleepDeadline, d <= Date() { performSleep() }
+    }
+
+    /// Scadenza: volume a zero in ~5 s, stop, chiusura del player.
+    private func performSleep() {
+        guard !sleepFading else { return }
+        sleepFading = true
+        sleepTimer = nil
+        sleepChoice = nil
+        cancelNextEpisode()
+        if let sys = AirPlayPlaybackModel.active, inSystemPlayer {
+            sys.fadeOut(seconds: 5) { finishSleep() }
+        } else {
+            vlc.fadeOut(seconds: 5) { Task { @MainActor in finishSleep() } }
+        }
+    }
+
+    private func finishSleep() {
+        // Salva il punto raggiunto prima di fermare (dopo lo stop VLC non lo sa più).
+        if !live, didBegin, !inSystemPlayer, let k = currentResumeKey, !currentEnded {
+            let s = vlc.currentSeconds
+            if s > 5 { app.setResume(k, seconds: s, duration: vlc.durationSeconds) }
+        }
+        AirPlayPlaybackModel.active?.stop()
+        vlc.stop()
+        vlc.restoreVolume()
+        // In background l'audio si ferma del tutto: la sessione si libera per le altre app.
+        if UIApplication.shared.applicationState == .background {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
+        sleepFading = false
+        dismiss()
     }
 
     private func flashSeek(_ dir: Int) {
@@ -961,6 +1327,7 @@ struct PlayerView: View {
         }
         vlc.onEnded = { Task { @MainActor in handleEnded() } }
         vlc.onRecordingStopped = { path in Task { @MainActor in recordingInterrupted(path) } }
+        vlc.onTimeshiftLost = { behind in Task { @MainActor in timeshiftLost(behind) } }
 
         // Controllo VPN prima di aprire un flusso di rete (i file locali non passano di qui).
         let vpn = VPNMonitor.shared
@@ -995,7 +1362,8 @@ struct PlayerView: View {
     private func teardown() {
         finishRecording(notify: false)
         hideTask?.cancel(); zapTask?.cancel(); toastTask?.cancel(); hudTask?.cancel()
-        nextTask?.cancel(); tickTask?.cancel()
+        nextTask?.cancel(); tickTask?.cancel(); archiveTask?.cancel()
+        sleepTimer = nil; sleepChoice = nil      // il timer di spegnimento vale solo per questo player
         NowPlayingService.shared.deactivate()
         if !live, didBegin, let k = currentResumeKey {
             // Se è arrivato in fondo la ripresa è già stata azzerata (a meno che sia ripartito).
@@ -1009,7 +1377,9 @@ struct PlayerView: View {
         vlc.onTick = nil
         vlc.onEnded = nil
         vlc.onRecordingStopped = nil
+        vlc.onTimeshiftLost = nil
         vlc.stop()
+        vlc.restoreVolume()
         UIApplication.shared.isIdleTimerDisabled = false
         if landscape { OrientationLock.set(.portrait) }
         OrientationLock.unlock()

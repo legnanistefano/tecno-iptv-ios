@@ -392,7 +392,7 @@ struct MultiViewScreen: View {
     private static var interfaceIsLandscape: Bool {
         guard let scene = UIApplication.shared.connectedScenes
             .compactMap({ $0 as? UIWindowScene }).first else { return false }
-        return scene.effectiveGeometry.interfaceOrientation.isLandscape
+        return scene.interfaceOrientation.isLandscape   // effectiveGeometry è solo iOS 26+
     }
 }
 

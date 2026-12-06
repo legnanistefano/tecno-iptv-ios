@@ -844,6 +844,9 @@ struct PlayerView: View {
         cancelNextEpisode()
         zapTask?.cancel(); zapTask = nil      // uno zapping in sospeso riaprirebbe VLC dietro il lettore di sistema
         archiveTask?.cancel(); archiveTask = nil
+        // Un solo lettore esterno alla volta: se la TV (Chromecast) sta trasmettendo, fermala.
+        if CastManager.shared.isCasting { CastManager.shared.disconnect() }
+        castTookOver = false
         vlc.stop()
         showControls = false
         // Il lettore di sistema pubblica da sé "In riproduzione": il servizio si fa da parte.

@@ -271,7 +271,8 @@ private struct DownloadRow: View {
 
     /// Fermo perché è partito "solo Wi-Fi" e adesso il Wi-Fi non c'è.
     private var waitingWiFi: Bool {
-        item.state == .downloading && item.wifiOnly == true && downloads.waitingForWiFi
+        item.state == .downloading && item.wifiOnly == true
+            && (!downloads.networkOnline || downloads.networkExpensive)
     }
 
     @ViewBuilder private var statusLine: some View {

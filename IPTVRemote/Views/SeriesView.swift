@@ -261,7 +261,7 @@ struct SeriesDetailView: View {
         switch downloads.item(id: key)?.state {
         case .completed:
             Button(role: .destructive) { downloads.remove(id: key) } label: { Label("Elimina", systemImage: "trash") }
-        case .downloading:
+        case .downloading, .queued:
             Button { downloads.pause(id: key) } label: { Label("Pausa", systemImage: "pause") }.tint(.orange)
         case .paused, .failed:
             Button { downloads.resume(id: key) } label: { Label("Riprendi", systemImage: "arrow.clockwise") }.tint(.blue)

@@ -249,6 +249,10 @@ struct MovieDetailView: View {
         case .downloading:
             Button { downloads.pause(id: resumeKey) } label: { Image(systemName: "pause.fill") }
                 .buttonStyle(.bordered)
+        case .queued:
+            // In coda dietro altri download: l'orologio lo segnala, il tocco lo mette in pausa.
+            Button { downloads.pause(id: resumeKey) } label: { Image(systemName: "clock") }
+                .buttonStyle(.bordered)
         case .paused, .failed:
             Button { downloads.resume(id: resumeKey) } label: { Image(systemName: "arrow.clockwise") }
                 .buttonStyle(.bordered)
@@ -257,7 +261,7 @@ struct MovieDetailView: View {
                 Image(systemName: "trash")
             }
             .buttonStyle(.bordered)
-        default:   // nil / queued
+        default:   // nil
             Button { startDownload() } label: { Image(systemName: "arrow.down.circle") }
                 .buttonStyle(.bordered)
         }

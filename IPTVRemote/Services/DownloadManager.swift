@@ -139,7 +139,9 @@ final class DownloadManager: NSObject, ObservableObject {
     @Published var wifiOnly: Bool = (UserDefaults.standard.object(forKey: DownloadManager.wifiOnlyKey) as? Bool) ?? true {
         didSet {
             UserDefaults.standard.set(wifiOnly, forKey: Self.wifiOnlyKey)
-            // I task in corso NON vengono toccati; quelli in coda useranno la sessione nuova.
+            // Quelli in coda useranno la sessione nuova; spegnendo "Solo Wi-Fi", i task
+            // "solo Wi-Fi" fermi tornano in coda per ripartire sulla rete cellulare.
+            if oldValue && !wifiOnly { requeueWiFiOnlyTasks() }
             pumpQueue()
         }
     }
@@ -169,6 +171,8 @@ final class DownloadManager: NSObject, ObservableObject {
     // in `didCompleteWithError` una cancellazione voluta da un errore reale.
     private var pauseRequested: Set<String> = []
     private var cancelRequested: Set<String> = []
+    // Task "solo Wi-Fi" annullati per ripartire sulla rete cellulare (Solo Wi-Fi spento).
+    private var requeueRequested: Set<String> = []
 
     /// La coda parte solo dopo la riconciliazione iniziale con i task ancora vivi:
     /// un task avviato prima verrebbe scambiato per "interrotto".
@@ -316,10 +320,22 @@ final class DownloadManager: NSObject, ObservableObject {
             items.removeAll { $0.id == id }
         }
         guard !names.isEmpty else { return }
+        // Il posto di un task annullato si libera solo quando il task è finito davvero
+        // (vedi `handleCompletion`); se non è già più vivo, si libera subito qui.
+        let cancelling = names.intersection(cancelRequested)
         allDownloadTasks { downloads in
+            let live = Set(downloads.compactMap { $0.taskDescription })
             for t in downloads where names.contains(t.taskDescription ?? "") { t.cancel() }
+            let gone = cancelling.subtracting(live)
+            if !gone.isEmpty {
+                Task { @MainActor in
+                    for n in gone { self.cancelRequested.remove(n) }
+                    self.pumpQueue()
+                }
+            }
         }
         save()
+        // Serve quando si tolgono solo elementi in coda/in pausa/completati.
         pumpQueue()
     }
 
@@ -345,7 +361,9 @@ final class DownloadManager: NSObject, ObservableObject {
     private func pumpQueue() {
         guard reconciled else { return }
         var changed = false
-        while activeCount < maxConcurrent {
+        // Gli annullamenti non ancora conclusi tengono ancora aperta la connessione:
+        // contano come posti occupati (limite di connessioni del server).
+        while activeCount + cancelRequested.count < maxConcurrent {
             let next = items.indices
                 .filter { items[$0].state == .queued }
                 .min { (items[$0].queuedAt ?? items[$0].addedAt) < (items[$1].queuedAt ?? items[$1].addedAt) }
@@ -373,16 +391,42 @@ final class DownloadManager: NSObject, ObservableObject {
         if let data = resumeData, !data.isEmpty {
             task = session.downloadTask(withResumeData: data)
         } else {
-            // Anche la richiesta porta il vincolo di rete (la regola più restrittiva vince).
-            var req = URLRequest(url: remoteURL)
-            req.allowsCellularAccess = !wifiOnly
-            req.allowsExpensiveNetworkAccess = !wifiOnly
-            task = session.downloadTask(with: req)
+            // Il vincolo di rete lo decide solo la sessione (wifiSession / cellularSession):
+            // se lo mettessimo anche sulla richiesta finirebbe nel resume data e resterebbe
+            // anche riprendendo con "Solo Wi-Fi" disattivato.
+            task = session.downloadTask(with: remoteURL)
         }
         // Tutto ciò che al delegato serve per calcolare la destinazione del file.
         task.taskDescription = fileName
         removeResumeData(fileName: fileName)
         task.resume()
+    }
+
+    /// Solo Wi-Fi spento: i task partiti "solo Wi-Fi" e fermi (niente Wi-Fi) tornano
+    /// in coda e ripartono sulla sessione cellulare; liberano subito i posti.
+    private func requeueWiFiOnlyTasks() {
+        let stalled = !networkOnline || networkExpensive
+        let names = Set(items.filter { $0.state == .downloading && $0.wifiOnly == true
+                                       && (stalled || $0.receivedBytes == 0) }.map { $0.fileName })
+        guard !names.isEmpty else { return }
+        requeueRequested.formUnion(names)
+        allDownloadTasks { downloads in
+            let found = Set(downloads.compactMap { $0.taskDescription }).intersection(names)
+            // Nessun resume data: la richiesta salvata porterebbe ancora il divieto di cellulare.
+            for t in downloads where names.contains(t.taskDescription ?? "") { t.cancel() }
+            Task { @MainActor in
+                for n in names.subtracting(found) { self.finishRequeue(fileName: n) }
+            }
+        }
+    }
+
+    private func finishRequeue(fileName: String) {
+        requeueRequested.remove(fileName)
+        removeResumeData(fileName: fileName)
+        guard let i = idx(fileName: fileName), items[i].state == .downloading else { return }
+        items[i].state = .queued
+        items[i].receivedBytes = 0; items[i].fractionCompleted = 0
+        save(); pumpQueue()
     }
 
     /// Tutti i task di download vivi, di entrambe le sessioni. Il completion gira
@@ -433,8 +477,11 @@ final class DownloadManager: NSObject, ObservableObject {
             try? FileManager.default.removeItem(at: DownloadPaths.filesDir.appendingPathComponent(fileName))
             cancelRequested.remove(fileName)
             pauseRequested.remove(fileName)
+            requeueRequested.remove(fileName)
+            pumpQueue()
             return
         }
+        requeueRequested.remove(fileName)
         items[i].state = .completed
         items[i].fractionCompleted = 1
         let size = fileSize(items[i].fileURL)
@@ -447,7 +494,11 @@ final class DownloadManager: NSObject, ObservableObject {
     }
 
     private func markFailed(fileName: String, message: String) {
-        guard let i = idx(fileName: fileName) else { return }
+        requeueRequested.remove(fileName)
+        guard let i = idx(fileName: fileName) else {
+            if cancelRequested.remove(fileName) != nil { pumpQueue() }
+            return
+        }
         items[i].state = .failed
         items[i].errorMessage = message
         save()
@@ -482,7 +533,9 @@ final class DownloadManager: NSObject, ObservableObject {
     private func handleCompletion(fileName: String, cancelled: Bool, resumeData: Data?, message: String) {
         if cancelled {
             // Eliminazione chiesta dall'utente: l'elemento è già fuori dal modello.
-            if cancelRequested.remove(fileName) != nil { pauseRequested.remove(fileName); return }
+            if cancelRequested.remove(fileName) != nil { pauseRequested.remove(fileName); pumpQueue(); return }
+            // Solo Wi-Fi spento: riparte da capo sulla sessione cellulare.
+            if requeueRequested.contains(fileName) { pauseRequested.remove(fileName); finishRequeue(fileName: fileName); return }
             guard let i = idx(fileName: fileName) else { pauseRequested.remove(fileName); return }
             // Pausa, oppure annullamento da parte di iOS (app chiusa dal multitasking,
             // poche risorse...): conserva i dati per riprendere da dove era arrivato.

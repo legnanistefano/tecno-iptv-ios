@@ -75,7 +75,7 @@ final class VPNMonitor: ObservableObject {
 
     private init() {
         let d = UserDefaults.standard
-        mode = (d.object(forKey: Self.modeKey) as? Int).flatMap { VPNCheckMode(rawValue: $0) } ?? .warn
+        mode = (d.object(forKey: Self.modeKey) as? Int).flatMap { VPNCheckMode(rawValue: $0) } ?? .off
         activationMethod = (d.object(forKey: Self.methodKey) as? Int).flatMap { VPNActivationMethod(rawValue: $0) } ?? .shortcut
         shortcutName = d.string(forKey: Self.shortcutKey) ?? Self.defaultShortcutName
         isActive = Self.detect()

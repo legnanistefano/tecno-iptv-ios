@@ -496,6 +496,8 @@ struct BackupRestoreReport {
     var accountsRestored = 0
     var switchedTo: String?
     var switchError: String?
+    /// Account del backup su cui passare dopo l'OK dell'avviso (il cambio chiude le Impostazioni).
+    var pendingSwitch: XtreamAccount?
     var restartAdvised = false
 
     var message: String {
@@ -509,6 +511,7 @@ struct BackupRestoreReport {
         if accountsRestored > 0 { lines.append("Account ripristinati: \(accountsRestored).") }
         if let switchedTo { lines.append("Ora sei sull'account «\(switchedTo)».") }
         if let switchError { lines.append("Cambio account non riuscito: \(switchError)") }
+        if let a = pendingSwitch { lines.append("Tocca OK per passare all'account «\(a.username)».") }
         if skipped > 0 { lines.append("Voci non valide ignorate: \(skipped).") }
         if restartAdvised {
             lines.append("Alcune preferenze vengono lette solo all'avvio: chiudi Tecno dal selettore delle app e riaprila.")
@@ -749,6 +752,13 @@ enum BackupService {
         app.commitResume()      // la posizione in memoria va su disco prima di unire/sostituire
         let local = appDefaults()
 
+        // Ripresa: per ogni voce vince la visione più recente (stessa regola di resumeMeta).
+        let metaDec = JSONDecoder()
+        let localMeta: [String: ResumeMeta] = (local[BackupKeys.resumeMeta] as? Data)
+            .flatMap { try? metaDec.decode([String: ResumeMeta].self, from: $0) } ?? [:]
+        let backupMeta: [String: ResumeMeta] = values[BackupKeys.resumeMeta]?.dataValue
+            .flatMap { try? metaDec.decode([String: ResumeMeta].self, from: $0) } ?? [:]
+
         // Sostituisci: via le voci attuali delle sezioni gestite. Le "altre preferenze"
         // (di funzioni che questa versione non conosce) si sovrascrivono soltanto.
         if !merge {
@@ -773,7 +783,8 @@ enum BackupService {
             }
             var value = v
             if merge, let oldAny = local[k], let old = BackupValue(plist: oldAny),
-               let merged = mergedValue(key: k, backup: v, local: old) {
+               let merged = mergedValue(key: k, backup: v, local: old,
+                                       localMeta: localMeta, backupMeta: backupMeta) {
                 value = merged
             }
             d.set(value.plist, forKey: k)
@@ -813,14 +824,10 @@ enum BackupService {
         }
 
         // Account attivo del backup (solo se richiesto).
+        // Il cambio account chiude le Impostazioni (RootView mostra "Connessione…"): lo fa BackupView dopo l'OK.
         if options.restoreAccounts, options.switchToBackupAccount, let a = file.accounts?.active,
            !(app.account.map { same($0, a) } ?? false) {
-            await app.switchAccount(a)
-            if let cur = app.account, same(cur, a) {
-                report.switchedTo = a.username
-            } else {
-                report.switchError = app.loginError ?? "accesso non riuscito."
-            }
+            report.pendingSwitch = a
         }
 
         report.restartAdvised = needsRestart
@@ -828,7 +835,9 @@ enum BackupService {
     }
 
     /// Regole di "Unisci". `nil` = nessuna regola: vince il valore del backup.
-    private static func mergedValue(key: String, backup: BackupValue, local: BackupValue) -> BackupValue? {
+    private static func mergedValue(key: String, backup: BackupValue, local: BackupValue,
+                                    localMeta: [String: ResumeMeta],
+                                    backupMeta: [String: ResumeMeta]) -> BackupValue? {
         if key == BackupKeys.favorites || key.hasPrefix(BackupKeys.hiddenPrefix) {
             guard let a = local.stringArray, let b = backup.stringArray else { return nil }
             return .array(union(a, b).map { .string($0) })
@@ -849,7 +858,15 @@ enum BackupService {
         }
         if key == BackupKeys.resume {
             guard let a = local.numberDict, let b = backup.numberDict else { return nil }
-            let m = b.merging(a) { _, mine in mine }
+            // Stessa voce su entrambi: i secondi seguono la scheda più recente (come resumeMeta),
+            // così la fila "Continua a guardare" e la ripresa del player coincidono.
+            var m = a
+            for (id, secs) in b {
+                guard a[id] != nil else { m[id] = secs; continue }
+                if let bm = backupMeta[id], localMeta[id].map({ bm.updatedAt > $0.updatedAt }) ?? true {
+                    m[id] = secs        // la visione del backup è più recente
+                }
+            }
             return .dict(m.mapValues { .double($0) })
         }
         if key == BackupKeys.resumeMeta {

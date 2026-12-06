@@ -77,8 +77,10 @@ struct BackupView: View {
         .alert("Ripristino completato", isPresented: Binding(
             get: { report != nil },
             set: { if !$0 { report = nil } }
-        ), presenting: report) { _ in
-            Button("OK") {}
+        ), presenting: report) { r in
+            Button("OK") {
+                if let a = r.pendingSwitch { Task { await app.switchAccount(a) } }
+            }
         } message: { r in
             Text(r.message)
         }
@@ -360,7 +362,9 @@ struct BackupView: View {
             let r = await BackupService.restore(file, options: options, app: app)
             restoring = false
             clearLoaded()
-            prepare()           // il backup da esportare ora riflette le preferenze ripristinate
+            // Con un cambio account in arrivo la schermata sta per chiudersi: niente nuovo file temporaneo (può contenere password).
+            // Altrimenti il backup da esportare ora riflette le preferenze ripristinate.
+            if r.pendingSwitch == nil { prepare() }
             report = r
         }
     }

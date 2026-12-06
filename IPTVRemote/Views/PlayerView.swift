@@ -1220,11 +1220,31 @@ struct PlayerView: View {
             c.previous = { Task { @MainActor in zap(-1) } }
         }
         NowPlayingService.shared.activate(c)
+
+        // Telecomando su Apple Watch: stesse azioni, più stop (chiude il player) e volume.
+        var h = PlayerRemote.Handlers(
+            playPause: { ctl.toggle() },
+            stop: { dismiss() }
+        )
+        h.volume = { dir in
+            let step: Float = 1.0 / 16.0
+            SystemVolume.set(min(max(SystemVolume.current + Float(dir) * step, 0), 1))
+        }
+        if !live {
+            if hasNextEpisode { h.next = { Task { @MainActor in playNextEpisode() } } }
+        } else if canZap {
+            h.next = { Task { @MainActor in zap(1) } }
+            h.previous = { Task { @MainActor in zap(-1) } }
+        }
+        PlayerRemote.shared.attach(h)
+
         updateNowPlaying()
     }
 
     private func updateNowPlaying() {
-        guard didBegin, !inSystemPlayer, NowPlayingService.shared.isActive else { return }
+        guard didBegin, !inSystemPlayer else { return }
+        PlayerRemote.shared.report(title: currentTitle, playing: vlc.playing, live: live)
+        guard NowPlayingService.shared.isActive else { return }
         let logo: String? = (live && index < channels.count) ? channels[index].icon : nil
         var subtitle: String? = live ? (nowOnAir?.title ?? "Diretta") : nil
         if isTimeshifted {
@@ -1426,6 +1446,7 @@ struct PlayerView: View {
         nextTask?.cancel(); tickTask?.cancel(); archiveTask?.cancel()
         sleepTimer = nil; sleepChoice = nil      // il timer di spegnimento vale solo per questo player
         NowPlayingService.shared.deactivate()
+        PlayerRemote.shared.detach()             // niente più comandi dal Watch verso questo player
         if !live, didBegin, let k = currentResumeKey {
             // Se è arrivato in fondo la ripresa è già stata azzerata (a meno che sia ripartito).
             if !currentEnded || vlc.playing {

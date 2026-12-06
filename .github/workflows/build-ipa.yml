@@ -134,11 +134,13 @@ jobs:
       - name: Build archivio (senza firma)
         run: |
           set -eo pipefail
+          # NB: niente "-sdk iphoneos": forzerebbe quell'SDK anche sulla Watch app
+          # incorporata (che va compilata con l'SDK watchOS). Basta il destination iOS,
+          # xcodebuild sceglie l'SDK giusto per ogni target (iphoneos app, watchos Watch).
           xcodebuild \
             -project IPTVRemote.xcodeproj \
             -scheme IPTVRemote \
             -configuration Release \
-            -sdk iphoneos \
             -destination 'generic/platform=iOS' \
             -archivePath build/IPTVRemote.xcarchive \
             archive \
@@ -147,65 +149,99 @@ jobs:
             CODE_SIGN_IDENTITY="" \
             DEVELOPMENT_TEAM=""
 
-      - name: Crea il .ipa (non firmato)
+      - name: Prepara il Payload completo (widget + Watch)
         run: |
-          set -e
+          set -eo pipefail
           APP_PATH="build/IPTVRemote.xcarchive/Products/Applications/IPTVRemote.app"
           if [ ! -d "$APP_PATH" ]; then
             echo "App non trovata in $APP_PATH"; ls -R build/IPTVRemote.xcarchive/Products || true; exit 1
           fi
-          rm -rf build/Payload build/*.ipa
+          rm -rf build/Payload build/*.ipa build/no-watch build/senza-widget
           mkdir -p build/Payload
           cp -R "$APP_PATH" build/Payload/
+          APP=build/Payload/IPTVRemote.app
           # Toglie i simboli di debug dal framework VLC incorporato (resta funzionante).
-          VBIN="build/Payload/IPTVRemote.app/Frameworks/MobileVLCKit.framework/MobileVLCKit"
+          VBIN="$APP/Frameworks/MobileVLCKit.framework/MobileVLCKit"
           if [ -f "$VBIN" ]; then
             ls -lh "$VBIN"; lipo -info "$VBIN" || true
             xcrun strip -S -x "$VBIN" -o "$VBIN.stripped" && mv "$VBIN.stripped" "$VBIN" || echo "strip saltato"
             ls -lh "$VBIN"
           fi
-          du -sh build/Payload/IPTVRemote.app
-          du -sh build/Payload/IPTVRemote.app/Frameworks/* || true
-          (cd build && zip -qr -9 Tecno-unsigned.ipa Payload)
-          ls -lh build/*.ipa
-
-      # >>> widget (feat/siri): controllo del widget + seconda IPA senza estensioni
-      - name: Controlla il widget e crea l'IPA senza widget
-        run: |
-          set -eo pipefail
-          APPEX="build/Payload/IPTVRemote.app/PlugIns/TecnoWidget.appex"
+          # >>> widget (feat/siri): il widget deve essere nell'app.
+          APPEX="$APP/PlugIns/TecnoWidget.appex"
           if [ ! -d "$APPEX" ]; then
             echo "ERRORE: il widget non e' nell'app ($APPEX)"
-            ls -la build/Payload/IPTVRemote.app/PlugIns 2>/dev/null || echo "(nessuna cartella PlugIns)"
+            ls -la "$APP/PlugIns" 2>/dev/null || echo "(nessuna cartella PlugIns)"
             exit 1
           fi
           echo "Widget incorporato:"; ls -la "$APPEX"
           /usr/libexec/PlistBuddy -c 'Print :NSExtension' "$APPEX/Info.plist"
-          # Elenco in una variabile: con pipefail, "unzip | grep -q" puo' fallire per SIGPIPE.
-          LIST=$(unzip -l build/Tecno-unsigned.ipa)
-          if ! grep -q 'Payload/IPTVRemote.app/PlugIns/TecnoWidget.appex/' <<< "$LIST"; then
-            echo "ERRORE: Tecno-unsigned.ipa non contiene PlugIns/TecnoWidget.appex"; exit 1
+          # <<< widget (feat/siri)
+          # >>> watch (onda4): la Watch app deve essere incorporata in Watch/.
+          WATCH="$APP/Watch/TecnoWatch.app"
+          if [ ! -d "$WATCH" ]; then
+            echo "ERRORE: la Watch app non e' incorporata ($WATCH)"
+            ls -la "$APP/Watch" 2>/dev/null || echo "(nessuna cartella Watch)"
+            echo "Contenuto dell'app:"; ls -la "$APP"
+            exit 1
           fi
-          # Ripiego per Impactor: stessa app senza PlugIns/ (se rifiuta l'estensione).
-          rm -rf build/senza-widget
-          mkdir -p build/senza-widget
-          cp -R build/Payload build/senza-widget/
+          echo "Watch app incorporata:"; ls -la "$WATCH"
+          /usr/libexec/PlistBuddy -c 'Print :WKCompanionAppBundleIdentifier' "$WATCH/Info.plist" || true
+          # <<< watch (onda4)
+          du -sh "$APP"
+          du -sh "$APP"/Frameworks/* 2>/dev/null || true
+          du -sh "$WATCH" 2>/dev/null || true
+
+      - name: Crea le tre IPA (con Watch / solo widget / senza estensioni)
+        run: |
+          set -eo pipefail
+          # 1) Variante NUOVA: app completa con widget E Watch app.
+          (cd build && zip -qr -9 Tecno-con-watch.ipa Payload)
+
+          # 2) IPA "attuale": con widget ma SENZA Watch (si toglie Watch/).
+          #    Il sideload con PlumeImpactor di una Watch app e' fragile: questa resta
+          #    l'IPA installabile senza Watch, identica per struttura a quelle di prima.
+          rm -rf build/no-watch && mkdir -p build/no-watch
+          cp -R build/Payload build/no-watch/
+          rm -rf build/no-watch/Payload/*.app/Watch
+          (cd build/no-watch && zip -qr -9 ../Tecno-unsigned.ipa Payload)
+
+          # 3) Ripiego per Impactor: senza widget E senza Watch.
+          rm -rf build/senza-widget && mkdir -p build/senza-widget
+          cp -R build/no-watch/Payload build/senza-widget/
           rm -rf build/senza-widget/Payload/*.app/PlugIns
           (cd build/senza-widget && zip -qr -9 ../Tecno-unsigned-senza-widget.ipa Payload)
-          LIST=$(unzip -l build/Tecno-unsigned-senza-widget.ipa)
-          if grep -q '/PlugIns/' <<< "$LIST"; then
-            echo "ERRORE: l'IPA senza widget contiene ancora PlugIns/"; exit 1
-          fi
-          ls -lh build/*.ipa
-      # <<< widget (feat/siri)
 
-      - name: Carica l'artifact IPA
+          # Verifiche (elenco in variabile: con pipefail "unzip | grep -q" fallisce per SIGPIPE).
+          CW=$(unzip -l build/Tecno-con-watch.ipa)
+          grep -q 'Payload/IPTVRemote.app/Watch/TecnoWatch.app/' <<< "$CW" || { echo "ERRORE: Tecno-con-watch.ipa senza Watch app"; exit 1; }
+          grep -q 'Payload/IPTVRemote.app/PlugIns/TecnoWidget.appex/' <<< "$CW" || { echo "ERRORE: Tecno-con-watch.ipa senza widget"; exit 1; }
+
+          UN=$(unzip -l build/Tecno-unsigned.ipa)
+          grep -q 'Payload/IPTVRemote.app/PlugIns/TecnoWidget.appex/' <<< "$UN" || { echo "ERRORE: Tecno-unsigned.ipa senza widget"; exit 1; }
+          if grep -q '/Watch/' <<< "$UN"; then echo "ERRORE: Tecno-unsigned.ipa contiene ancora Watch/"; exit 1; fi
+
+          SW=$(unzip -l build/Tecno-unsigned-senza-widget.ipa)
+          if grep -q '/PlugIns/' <<< "$SW"; then echo "ERRORE: l'IPA senza widget contiene ancora PlugIns/"; exit 1; fi
+          if grep -q '/Watch/' <<< "$SW"; then echo "ERRORE: l'IPA senza widget contiene ancora Watch/"; exit 1; fi
+
+          ls -lh build/*.ipa
+
+      - name: Carica l'artifact IPA (attuali, senza Watch)
         uses: actions/upload-artifact@v4
         with:
           name: Tecno-unsigned-ipa
-          # >>> widget (feat/siri): due file nello stesso artifact (con e senza widget)
+          # Le IPA "di sempre": con widget e senza widget, entrambe SENZA Watch.
           path: |
             build/Tecno-unsigned.ipa
             build/Tecno-unsigned-senza-widget.ipa
-          # <<< widget (feat/siri)
           if-no-files-found: error
+
+      # >>> watch (onda4): variante CON la Watch app, artifact separato.
+      - name: Carica l'artifact IPA con Watch
+        uses: actions/upload-artifact@v4
+        with:
+          name: Tecno-con-watch-ipa
+          path: build/Tecno-con-watch.ipa
+          if-no-files-found: error
+      # <<< watch (onda4)

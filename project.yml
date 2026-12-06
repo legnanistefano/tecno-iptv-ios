@@ -43,6 +43,13 @@ targets:
         # Registrazioni e download visibili nell'app File.
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
+        # >>> Chromecast (Google Cast SDK): permesso "Rete locale" e servizi Bonjour
+        # cercati dal SDK (CC1AD845 = Default Media Receiver).
+        NSLocalNetworkUsageDescription: "Tecno cerca i Chromecast e le TV con Google Cast sulla tua rete Wi-Fi per trasmettere canali e film."
+        NSBonjourServices:
+          - _googlecast._tcp
+          - _CC1AD845._googlecast._tcp
+        # <<< Chromecast
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
           - UIInterfaceOrientationLandscapeLeft
@@ -70,6 +77,11 @@ targets:
       - framework: Vendor/MobileVLCKit.xcframework
         embed: true
         codeSign: false
+      # >>> Chromecast: Google Cast SDK dinamico (solo arm64). Lo scarica la CI in Vendor/.
+      - framework: Vendor/GoogleCast.xcframework
+        embed: true
+        codeSign: false
+      # <<< Chromecast
       # Frameworks di sistema richiesti da MobileVLCKit (dal suo podspec).
       - sdk: AVFoundation.framework
       - sdk: AudioToolbox.framework

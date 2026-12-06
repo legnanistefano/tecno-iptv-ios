@@ -94,6 +94,9 @@ struct PlayerView: View {
     @State private var showInfo = false
     @State private var info: StreamInfo?
 
+    // Chromecast (pannello CastPickerSheet)
+    @State private var chromecast: ChromecastLaunch?
+
     private struct AirPlayLaunch: Equatable { let url: URL; let start: Double }
 
     private enum DragAxis { case horizontal, brightness, volume }
@@ -181,6 +184,24 @@ struct PlayerView: View {
         .animation(.easeInOut(duration: 0.2), value: nextCountdown == nil)
         .sheet(isPresented: $showTracks) { TrackSelectionSheet(vlc: vlc) }
         .sheet(isPresented: $showTuning) { PlaybackTuningSheet(vlc: vlc, live: live) }
+        .sheet(item: $chromecast) { c in
+            CastPickerSheet(
+                url: c.url, title: currentTitle, live: live, startSeconds: c.start,
+                onStartedCasting: {
+                    // La TV scarica il flusso da sola: l'iPhone si ferma (spesso è ammessa una sola connessione).
+                    cancelNextEpisode()
+                    vlc.stop()
+                    NowPlayingService.shared.deactivate()
+                },
+                onStoppedCasting: { secs in
+                    // Player già chiuso (teardown stacca le chiusure di VLC): niente ripartenza.
+                    guard vlc.onEnded != nil else { return }
+                    // Trasmissione finita: si riprende sull'iPhone (nei film dal punto raggiunto sulla TV).
+                    vlc.retryNow(at: live ? nil : secs)
+                    registerRemote()
+                }
+            )
+        }
         .onAppear { startPlayback() }
         .onDisappear { teardown() }
         // Tocco su un promemoria: chiudi questo player (aperto da qualunque scheda),
@@ -487,6 +508,13 @@ struct PlayerView: View {
                 }
                 Button { showTuning = true } label: {
                     Label("Velocità e sincronia", systemImage: "speedometer")
+                }
+                Button {
+                    // Stesse regole di AirPlay: canale Xtream in HLS, altrimenti il flusso in riproduzione.
+                    let src = (live && index < channels.count) ? app.client?.castURL(live: channels[index]) : vlc.sourceURL
+                    chromecast = ChromecastLaunch(url: src ?? vlc.sourceURL ?? url, start: live ? 0 : vlc.currentSeconds)
+                } label: {
+                    Label("Trasmetti a Chromecast", systemImage: "tv.and.mediabox")
                 }
                 Button { toggleInfo() } label: {
                     if showInfo {

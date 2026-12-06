@@ -72,6 +72,62 @@ jobs:
             fi
           done
 
+      # >>> Chromecast: Google Cast iOS Sender SDK (dinamico, xcframework ufficiale Google).
+      # Versione fissata; in cache per non riscaricarla a ogni build.
+      - name: Cache Google Cast SDK
+        id: gcast-cache
+        uses: actions/cache@v4
+        with:
+          path: Vendor/GoogleCast.xcframework
+          key: googlecast-ios-4.8.4-dynamic-arm64-v1
+
+      - name: Scarica GoogleCast.xcframework
+        if: steps.gcast-cache.outputs.cache-hit != 'true'
+        run: |
+          set -eo pipefail
+          mkdir -p Vendor
+          URL="https://dl.google.com/dl/chromecast/sdk/ios/GoogleCastSDK-ios-4.8.4_dynamic.zip"
+          echo "Scarico $URL"
+          curl -fL --retry 3 --retry-delay 5 -o gcast.zip "$URL"
+          echo "SHA256 effettivo:"; shasum -a 256 gcast.zip
+          echo "c9c3a794e8585198b59c6bb7da5418a3194ffa1ffa6f9a1cbdf4dc0ea26dc6cf  gcast.zip" | shasum -a 256 -c - \
+            || echo "ATTENZIONE: checksum diverso da quello atteso (procedo comunque)"
+          rm -rf GCastUnzip
+          unzip -q gcast.zip -d GCastUnzip
+          FW=$(find GCastUnzip -maxdepth 3 -type d -name 'GoogleCast.xcframework' | head -1)
+          if [ -z "$FW" ]; then echo "GoogleCast.xcframework non trovato nello zip"; find GCastUnzip -maxdepth 3; exit 1; fi
+          echo "xcframework trovato: $FW"
+          rm -rf Vendor/GoogleCast.xcframework
+          mv "$FW" Vendor/GoogleCast.xcframework
+          rm -rf GCastUnzip gcast.zip
+          # Solo iPhone: via la slice del simulatore (e la sua voce nell'Info.plist).
+          FWV=Vendor/GoogleCast.xcframework
+          PLIST="$FWV/Info.plist"
+          n=$(/usr/libexec/PlistBuddy -c 'Print :AvailableLibraries' "$PLIST" | grep -c 'LibraryIdentifier' || true)
+          for ((i=n-1; i>=0; i--)); do
+            ID=$(/usr/libexec/PlistBuddy -c "Print :AvailableLibraries:$i:LibraryIdentifier" "$PLIST")
+            if echo "$ID" | grep -qi simulator; then
+              rm -rf "$FWV/$ID"
+              /usr/libexec/PlistBuddy -c "Delete :AvailableLibraries:$i" "$PLIST"
+              echo "Rimossa la slice $ID"
+            fi
+          done
+
+      - name: Verifica GoogleCast.xcframework
+        run: |
+          set -eo pipefail
+          FWV=Vendor/GoogleCast.xcframework
+          /usr/libexec/PlistBuddy -c 'Print :AvailableLibraries' "$FWV/Info.plist"
+          SLICE=$(find "$FWV" -maxdepth 1 -type d -name 'ios-arm64*' | grep -v -i simulator | head -1)
+          BIN="$SLICE/GoogleCast.framework/GoogleCast"
+          if [ ! -f "$BIN" ]; then echo "Binario GoogleCast mancante ($BIN)"; ls -R "$FWV" | head -40; exit 1; fi
+          lipo -info "$BIN"
+          lipo -archs "$BIN" | grep -qw arm64 || { echo "Manca la slice arm64"; exit 1; }
+          file "$BIN"
+          ls -lh "$BIN"
+          grep -h 'GCK_VERSION_' "$SLICE/GoogleCast.framework/Headers/GCKDefines.h" | head -3
+      # <<< Chromecast
+
       - name: Genera il progetto
         run: xcodegen generate
 

@@ -70,7 +70,11 @@ struct PlayerView: View {
         self.episodeIndex = episodeIndex
         self.adoptedPlayer = adoptedPlayer
         self.onHandBack = onHandBack
-        _vlc = StateObject(wrappedValue: adoptedPlayer ?? VLCController())
+        // >>> onda5-mini
+        // Stesso canale che suona nel mini-lettore: il player ne prende il lettore (niente riapertura).
+        let fromMini = adoptedPlayer == nil ? MiniPlayerCenter.shared.claim(url: url, live: live) : nil
+        _vlc = StateObject(wrappedValue: adoptedPlayer ?? fromMini ?? VLCController())
+        // <<< onda5-mini
     }
 
     @State private var showControls = true
@@ -138,6 +142,13 @@ struct PlayerView: View {
     // Chromecast (pannello CastPickerSheet)
     @State private var chromecast: ChromecastLaunch?
     @State private var castTookOver = false   // la TV ha preso il posto di VLC (resta vero anche chiudendo il pannello)
+
+    // >>> onda5-mini
+    /// "Riduci": alla chiusura il lettore passa al mini-lettore invece di fermarsi.
+    @State private var miniHandOff: MiniPlayerSession?
+    /// Il lettore viene dal mini-lettore: continua lo stesso flusso.
+    @State private var continuingFromMini = false
+    // <<< onda5-mini
 
     private struct AirPlayLaunch: Equatable { let url: URL; let start: Double }
 
@@ -580,6 +591,11 @@ struct PlayerView: View {
     private var topBar: some View {
         HStack(spacing: 8) {
             roundButton("xmark", label: "Chiudi") { dismiss() }
+            // >>> onda5-mini
+            if canMinimize {
+                roundButton("chevron.down", label: "Riduci") { minimize() }
+            }
+            // <<< onda5-mini
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(currentTitle).font(.headline).lineLimit(1)
@@ -1423,6 +1439,15 @@ struct PlayerView: View {
     private func startPlayback() {
         guard !started else { return }
         started = true
+        // >>> onda5-mini
+        // Prima di agganciare le chiusure al lettore: il mini stacca le sue.
+        continuingFromMini = MiniPlayerCenter.shared.consumeClaim(vlc)
+        if continuingFromMini {
+            if let d = MiniPlayerCenter.shared.takeSleepDeadline() { sleepTimer = .at(d) }
+        } else {
+            MiniPlayerCenter.shared.prepareForNewPlayback()   // un altro contenuto: il mini si ferma
+        }
+        // <<< onda5-mini
         index = channels.isEmpty ? 0 : min(max(channelIndex, 0), channels.count - 1)
         epIndex = episodes.isEmpty ? 0 : min(max(episodeIndex, 0), episodes.count - 1)
         currentTitle = title
@@ -1444,7 +1469,7 @@ struct PlayerView: View {
         vpn.refresh()
         // Lettore adottato dal multischermo: il controllo VPN è già stato fatto lì.
         let adoptedOK = adoptedPlayer.map { $0 === vlc && $0.canHandOver(url: url) } ?? false
-        if !adoptedOK, vpn.needsGate(for: url) {
+        if !adoptedOK, !continuingFromMini, vpn.needsGate(for: url) {
             showControls = false
             vpnWarned = true
             vpnGate = true
@@ -1459,6 +1484,11 @@ struct PlayerView: View {
         guard !didBegin else { return }
         didBegin = true
         let start = (!live && currentResumeKey != nil) ? app.resumePosition(currentResumeKey!) : 0
+        // >>> onda5-mini
+        if continuingFromMini {
+            vlc.prepareForFullScreen()            // dal mini-lettore: stesso flusso (diretta o film), continua
+        } else
+        // <<< onda5-mini
         if let a = adoptedPlayer, a === vlc, a.canHandOver(url: url) {
             vlc.prepareForFullScreen()            // stesso flusso del riquadro: continua
         } else if adoptedPlayer != nil {
@@ -1497,6 +1527,11 @@ struct PlayerView: View {
         vlc.onEnded = nil
         vlc.onRecordingStopped = nil
         vlc.onTimeshiftLost = nil
+        // >>> onda5-mini
+        if let m = miniHandOff, m.controller === vlc, MiniPlayerCenter.shared.adopt(m, app: app) {
+            vlc.restoreVolume()      // "Riduci": continua nel mini-lettore
+        } else
+        // <<< onda5-mini
         if let back = onHandBack, back(vlc) {
             vlc.restoreVolume()      // lo riprende il multischermo: niente stop, niente riapertura
         } else {
@@ -1507,6 +1542,36 @@ struct PlayerView: View {
         if landscape { OrientationLock.set(.portrait) }
         OrientationLock.unlock()
     }
+
+    // >>> onda5-mini
+    // MARK: - mini-lettore ("Riduci")
+
+    /// "Riduci" possibile: VLC sta suonando qui (non AirPlay/PiP/Chromecast), niente
+    /// registrazione (legata a questa vista), niente archivio (stato della vista),
+    /// non nel multischermo (il lettore torna al riquadro).
+    private var canMinimize: Bool {
+        onHandBack == nil && didBegin && !vpnGate && !inSystemPlayer
+            && !castTookOver && !CastManager.shared.isCasting
+            && !vlc.recording && recStart == nil && recSession == nil
+            && archiveStart == nil && archiveTask == nil && !sleepFading
+    }
+
+    /// Chiude lo schermo intero senza fermare: il lettore passa al mini-lettore.
+    private func minimize() {
+        guard canMinimize else { return }
+        zapTask?.cancel(); zapTask = nil
+        cancelNextEpisode()
+        let i = live ? (playingIndex ?? index) : index
+        let t = (live && i < channels.count) ? channels[i].name : currentTitle
+        miniHandOff = MiniPlayerSession(
+            controller: vlc, url: vlc.sourceURL ?? url, title: t, live: live,
+            resumeKey: currentResumeKey,
+            channels: channels, channelIndex: i,
+            episodes: episodes, episodeIndex: epIndex,
+            sleepDeadline: sleepDeadline)
+        dismiss()
+    }
+    // <<< onda5-mini
 
     private func toggleControls() {
         if showChannelList { showChannelList = false; return }

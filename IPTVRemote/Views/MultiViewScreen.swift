@@ -269,6 +269,7 @@ struct MultiViewScreen: View {
     private func setup() {
         guard !started else { return }
         started = true
+        MiniPlayerCenter.shared.stop()      // onda5-mini: un flusso alla volta, il mini-lettore si ferma
         wasLandscape = Self.interfaceIsLandscape
         OrientationLock.set(.landscape)
         UIApplication.shared.isIdleTimerDisabled = true      // lo schermo non si spegne

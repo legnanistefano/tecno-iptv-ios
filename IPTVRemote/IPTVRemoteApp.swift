@@ -28,6 +28,13 @@ struct IPTVRemoteApp: App {
                 // Telecomando su Apple Watch (WatchConnectivity): manda preferiti/recenti
                 // e stato, riceve i comandi. Nessun effetto se non c'è un Watch abbinato.
                 .onAppear { WatchBridge.shared.start(app: app) }
+                // >>> onda5-mini
+                // Logout o cambio account: il mini-lettore si ferma.
+                .onChange(of: app.phase) { p in
+                    if p != .loggedIn { MiniPlayerCenter.shared.stop() }
+                }
+                .onChange(of: app.listScope) { _ in MiniPlayerCenter.shared.stop() }
+                // <<< onda5-mini
                 // tecno://vpn: ritorno dal Comando Rapido "Attiva VPN" → ricontrolla la VPN.
                 // Gli altri link tecno:// (widget, Siri, Comandi Rapidi): canali, schede,
                 // guida e ricerca (vedi DeepLinkRouter).

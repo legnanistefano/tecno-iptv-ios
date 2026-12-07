@@ -217,6 +217,10 @@ struct SeriesDetailView: View {
         let app = self.app
         let seriesName = series.name
         let poster = series.cover
+        // >>> onda5-player: dati per i sottotitoli online (OpenSubtitles)
+        let subTitle = OpenSubtitlesService.cleanTitle(seriesName)
+        let seriesTmdb = details?.tmdbId.flatMap { ($0.isEmpty || $0 == "0") ? nil : $0 }
+        // <<< onda5-player
         return bySeason.flatMap { group -> [EpisodeQueueItem] in
             group.items.compactMap { ep -> EpisodeQueueItem? in
                 let key = "ep:\(ep.id)"
@@ -224,6 +228,13 @@ struct SeriesDetailView: View {
                 guard let url = downloads.localURL(for: key) ?? app.client?.playbackURL(episode: ep) else { return nil }
                 let name = ep.title ?? seriesName
                 let ext = ep.containerExtension
+                // >>> onda5-player
+                SubtitleContextStore.shared.set(
+                    SubtitleSearchContext(title: subTitle.title, year: subTitle.year,
+                                          parentTmdbId: seriesTmdb,
+                                          season: ep.season ?? group.season, episode: ep.episodeNum),
+                    for: key)
+                // <<< onda5-player
                 return EpisodeQueueItem(
                     id: ep.id,
                     title: "S\(group.season) E\(ep.episodeNum ?? 0) · \(name)",

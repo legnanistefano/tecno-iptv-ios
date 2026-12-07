@@ -139,6 +139,11 @@ struct PlayerView: View {
     @State private var chromecast: ChromecastLaunch?
     @State private var castTookOver = false   // la TV ha preso il posto di VLC (resta vero anche chiudendo il pannello)
 
+    // >>> onda5-player
+    @State private var showKeypad = false
+    @StateObject private var autoSubs = AutoSubtitleLoader()
+    // <<< onda5-player
+
     private struct AirPlayLaunch: Equatable { let url: URL; let start: Double }
 
     private enum SleepTimer: Equatable {
@@ -173,6 +178,11 @@ struct PlayerView: View {
             ZStack {
                 Color.black.ignoresSafeArea()
                 VLCVideoSurface(controller: vlc).ignoresSafeArea()
+                // >>> onda5-player
+                if vlc.audioOnly && !inSystemPlayer {
+                    AudioOnlyBackdrop(title: currentTitle, subtitle: nowOnAir?.title)
+                }
+                // <<< onda5-player
                 // Necessaria per regolare il volume di sistema col gesto (e nasconde l'HUD di iOS).
                 SystemVolumeView().frame(width: 1, height: 1).opacity(0.01)
 
@@ -194,6 +204,13 @@ struct PlayerView: View {
                 if showChannelList && canZap {
                     channelPanel(geo).transition(.move(edge: .trailing))
                 }
+                // >>> onda5-player
+                if showKeypad && canZap {
+                    ChannelKeypadOverlay(isPresented: $showKeypad) { n in goToChannelNumber(n) }
+                        .transition(.opacity)
+                        .zIndex(6)
+                }
+                // <<< onda5-player
                 if let a = airPlay {
                     AirPlayPlayerView(url: a.url, title: currentTitle, startSeconds: a.start) { secs in
                         returnFromSystemPlayer(secs, start: a.start)
@@ -237,7 +254,10 @@ struct PlayerView: View {
         .animation(.easeInOut(duration: 0.2), value: showControls)
         .animation(.easeInOut(duration: 0.25), value: showChannelList)
         .animation(.easeInOut(duration: 0.2), value: nextCountdown == nil)
-        .sheet(isPresented: $showTracks) { TrackSelectionSheet(vlc: vlc) }
+        .sheet(isPresented: $showTracks) {
+            // onda5-player: "Cerca online…" (OpenSubtitles) solo per i contenuti on demand
+            TrackSelectionSheet(vlc: vlc, online: live ? nil : subtitleRequest)
+        }
         .sheet(isPresented: $showTuning) { PlaybackTuningSheet(vlc: vlc, live: live) }
         .sheet(item: $chromecast) { c in
             CastPickerSheet(
@@ -267,6 +287,12 @@ struct PlayerView: View {
         .onReceive(app.$pendingTab) { t in if t != nil { dismiss() } }
         .onReceive(app.$pendingSearch) { q in if q != nil { dismiss() } }
         .onChange(of: vlc.playing) { _ in updateNowPlaying() }
+        // >>> onda5-player: sottotitoli automatici all'avvio di film/episodi
+        .onChange(of: vlc.playing) { p in
+            guard p, !live, didBegin, !inSystemPlayer else { return }
+            autoSubs.contentStarted(subtitleRequest, vlc: vlc) { m in showToast(m) }
+        }
+        // <<< onda5-player
         .onChange(of: vlc.livePaused) { _ in updateNowPlaying() }
         .onChange(of: scenePhase) { phase in
             // Schermo bloccato / app in background: l'audio continua (sessione .playback),
@@ -613,6 +639,15 @@ struct PlayerView: View {
                 Button { showTuning = true } label: {
                     Label("Velocità e sincronia", systemImage: "speedometer")
                 }
+                // >>> onda5-player
+                Button { toggleAudioOnly() } label: {
+                    if vlc.audioOnly {
+                        Label("Solo audio", systemImage: "checkmark")
+                    } else {
+                        Label("Solo audio", systemImage: "speaker.wave.2")
+                    }
+                }
+                // <<< onda5-player
                 Button {
                     // Stesse regole di AirPlay: canale Xtream in HLS, altrimenti il flusso in riproduzione.
                     let src = (live && index < channels.count) ? app.client?.castURL(live: channels[index]) : vlc.sourceURL
@@ -746,6 +781,16 @@ struct PlayerView: View {
                         .font(.caption2).foregroundStyle(.white.opacity(0.6))
                         .allowsHitTesting(false)
                 }
+                // >>> onda5-player
+                if canZap {
+                    pillButton("123", icon: "circle.grid.3x3.fill") {
+                        showChannelList = false
+                        showControls = false
+                        showKeypad = true
+                    }
+                    .accessibilityLabel("Tastierino numerico")
+                }
+                // <<< onda5-player
             }
             .foregroundStyle(.white)
         }
@@ -1478,6 +1523,11 @@ struct PlayerView: View {
     }
 
     private func teardown() {
+        // >>> onda5-player
+        autoSubs.cancel()
+        // Il lettore può tornare al multischermo: lì il video deve vedersi.
+        if vlc.audioOnly { vlc.setAudioOnly(false) }
+        // <<< onda5-player
         finishRecording(notify: false)
         hideTask?.cancel(); zapTask?.cancel(); toastTask?.cancel(); hudTask?.cancel()
         nextTask?.cancel(); tickTask?.cancel(); archiveTask?.cancel()
@@ -1508,6 +1558,39 @@ struct PlayerView: View {
         OrientationLock.unlock()
     }
 
+    // >>> onda5-player
+    // MARK: - tastierino, solo audio, sottotitoli online
+
+    /// Tastierino: numero del canale (o posizione nella lista) → stesso zapping di swipe/pulsanti.
+    private func goToChannelNumber(_ n: Int) {
+        guard canZap else { return }
+        guard let i = ChannelKeypad.index(for: n, in: channels) else {
+            showToast("Canale \(n) non trovato")
+            return
+        }
+        if i == index {
+            showToast("\(i + 1) · \(channels[i].name)")
+            return
+        }
+        zap(i - index)
+    }
+
+    private func toggleAudioOnly() {
+        if !vlc.audioOnly && vlc.recording {
+            showToast("Non disponibile durante la registrazione")
+            return
+        }
+        vlc.setAudioOnly(!vlc.audioOnly)
+        showToast(vlc.audioOnly ? "Solo audio: video spento, risparmi batteria" : "Video riattivato")
+        scheduleHide()
+    }
+
+    /// Cosa si sta guardando, per OpenSubtitles.
+    private var subtitleRequest: OnlineSubtitleRequest {
+        OnlineSubtitleRequest(resumeKey: currentResumeKey, title: currentTitle, client: app.client)
+    }
+    // <<< onda5-player
+
     private func toggleControls() {
         if showChannelList { showChannelList = false; return }
         showControls.toggle()
@@ -1527,6 +1610,7 @@ struct PlayerView: View {
 
 struct TrackSelectionSheet: View {
     @ObservedObject var vlc: VLCController
+    var online: OnlineSubtitleRequest? = nil      // onda5-player: "Cerca online…"
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -1548,6 +1632,15 @@ struct TrackSelectionSheet: View {
                     ForEach(vlc.subtitleTracks) { t in
                         row(t.name, t.id == vlc.currentSubtitleIndex) { vlc.setSubtitle(t.id) }
                     }
+                    // >>> onda5-player
+                    if let online {
+                        NavigationLink {
+                            OnlineSubtitlesView(vlc: vlc, request: online)
+                        } label: {
+                            Label("Cerca online…", systemImage: "magnifyingglass")
+                        }
+                    }
+                    // <<< onda5-player
                 }
                 Section("Formato video") {
                     ForEach(VideoFit.allCases, id: \.self) { f in

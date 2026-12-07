@@ -33,6 +33,11 @@ struct SettingsView: View {
 
                 VPNSettingsSection()
 
+                // >>> onda5-player
+                PlayerAudioSettingsSection()
+                SubtitleSettingsSection()
+                // <<< onda5-player
+
                 Section {
                     Picker("Formato canali live", selection: Binding(
                         get: { app.preferredFormat },

@@ -34,6 +34,9 @@ enum MainTab: Hashable {
 struct MainTabView: View {
     @EnvironmentObject var app: AppState
     @State private var tab: MainTab = .live
+    // >>> onda5-mini
+    @ObservedObject private var mini = MiniPlayerCenter.shared
+    // <<< onda5-mini
 
     var body: some View {
         // 5 schede (oltre la 5ª iOS le nasconderebbe in "Altro").
@@ -55,6 +58,14 @@ struct MainTabView: View {
                 .tabItem { Label("Download", systemImage: "arrow.down.circle") }
                 .tag(MainTab.downloads)
         }
+        // >>> onda5-mini
+        // Mini-lettore sopra la barra delle schede; tocco = di nuovo a schermo intero.
+        .overlay(alignment: .bottom) { MiniPlayerOverlay(center: mini) }
+        .fullScreenCover(item: $mini.restoring) { s in
+            MiniPlayerOverlay.restoredPlayer(s)
+                .environmentObject(app)
+        }
+        // <<< onda5-mini
         // Tocco su un promemoria (anche ad app chiusa: il valore resta in attesa
         // finché questa vista non compare): vai su Live TV e apri il canale.
         .onReceive(ReminderManager.shared.$tappedStreamID) { id in

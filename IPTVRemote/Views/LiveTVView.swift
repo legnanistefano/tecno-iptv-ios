@@ -23,6 +23,16 @@ struct LiveTVView: View {
     /// Guida TV aperta da Siri / widget (tecno://tab/guida).
     @State private var guideFromLink = false
     @AppStorage("sortLive") private var sort = 0
+    // >>> onda5-social
+    /// Lettori delle anteprime (tieni premuto un canale).
+    @StateObject private var previews = ChannelPreviewCenter()
+    @AppStorage(ChannelPreviewPrefs.key) private var previewOnHold = true
+    /// Categorie per adulti col controllo genitori attivo: niente anteprima (anche se sbloccate).
+    private var noPreviewCats: Set<String> {
+        guard app.parentalEnabled else { return [] }
+        return Set(cats.filter { app.isAdultCategory($0) }.map { $0.id })
+    }
+    // <<< onda5-social
 
     /// Categorie escluse: controllo genitori + nascoste a mano.
     private var hidden: Set<String> { app.excludedCategoryIDs(cats, kind: .live) }
@@ -140,8 +150,10 @@ struct LiveTVView: View {
                 .environmentObject(app)
         }
         .fullScreenCover(item: $launch) { l in
+            // onda5-social: adoptedPlayer = lettore dell'anteprima ("Guarda" dal menu).
             PlayerView(url: l.url, title: l.channels[l.index].name, live: true,
-                       channels: l.channels, channelIndex: l.index)
+                       channels: l.channels, channelIndex: l.index,
+                       adoptedPlayer: l.player)
         }
     }
 
@@ -167,23 +179,31 @@ struct LiveTVView: View {
     }
 
     private var channelRows: some View {
-        ForEach(filtered) { ch in
+        let noPreview = noPreviewCats      // onda5-social
+        return ForEach(filtered) { ch in
             row(ch)
                 .contentShape(Rectangle())
                 .onTapGesture { play(ch) }      // tocco = parte subito
-                .contextMenu {
-                    Button { play(ch) } label: { Label("Guarda", systemImage: "play.fill") }
+                // >>> onda5-social: tieni premuto = anteprima dal vivo + menu
+                .channelPreviewMenu(ch, app: app, center: previews,
+                                    enabled: previewOnHold && !noPreview.contains(ch.categoryId ?? "")) {
+                    Button { play(ch, adopt: true) } label: { Label("Guarda", systemImage: "play.fill") }
                     Button { sheetChannel = ch } label: {
                         Label(ch.tvArchive ? "Guida e catchup" : "Guida TV", systemImage: "list.bullet.rectangle")
                     }
                     favButton("live", ch.streamId, ch.name)
+                    Button { openInMultiView(ch) } label: {
+                        Label("Apri nel multischermo", systemImage: "rectangle.split.2x2")
+                    }
                 }
+                // <<< onda5-social
         }
     }
 
     /// Fila orizzontale compatta dei canali visti di recente (logo + nome).
     private var recentsRow: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
+        let noPreview = noPreviewCats      // onda5-social
+        return ScrollView(.horizontal, showsIndicators: false) {
             HStack(alignment: .top, spacing: 12) {
                 ForEach(recentChannels) { ch in
                     VStack(spacing: 4) {
@@ -196,8 +216,10 @@ struct LiveTVView: View {
                     .contentShape(Rectangle())
                     // Parte nel contesto della lista completa (zapping su tutti i canali).
                     .onTapGesture { play(ch, in: allVisible) }
-                    .contextMenu {
-                        Button { play(ch, in: allVisible) } label: { Label("Guarda", systemImage: "play.fill") }
+                    // onda5-social: anteprima dal vivo anche sui recenti.
+                    .channelPreviewMenu(ch, app: app, center: previews,
+                                        enabled: previewOnHold && !noPreview.contains(ch.categoryId ?? "")) {
+                        Button { play(ch, in: allVisible, adopt: true) } label: { Label("Guarda", systemImage: "play.fill") }
                         Button { sheetChannel = ch } label: {
                             Label(ch.tvArchive ? "Guida e catchup" : "Guida TV", systemImage: "list.bullet.rectangle")
                         }
@@ -248,17 +270,29 @@ struct LiveTVView: View {
         }
     }
 
-    private func play(_ ch: XtreamLiveStream) {
-        play(ch, in: filtered)
+    private func play(_ ch: XtreamLiveStream, adopt: Bool = false) {
+        play(ch, in: filtered, adopt: adopt)
     }
 
     /// Avvia `ch` con `list` come lista per lo zapping.
-    private func play(_ ch: XtreamLiveStream, in list: [XtreamLiveStream]) {
+    /// `adopt` (onda5-social): "Guarda" dal menu con anteprima, lo schermo intero
+    /// continua il flusso del lettore dell'anteprima invece di riaprirlo.
+    private func play(_ ch: XtreamLiveStream, in list: [XtreamLiveStream], adopt: Bool = false) {
         guard let i = list.firstIndex(where: { $0.id == ch.id }),
               let url = app.client?.playbackURL(live: ch) else { return }
         app.noteRecentChannel(ch.streamId)
-        launch = LiveLaunch(url: url, channels: list, index: i)
+        let lent = adopt ? previews.claim(streamId: ch.streamId, url: url) : nil
+        launch = LiveLaunch(url: url, channels: list, index: i, player: lent)
     }
+
+    // >>> onda5-social
+    /// "Apri nel multischermo": il canale va in cima ai recenti, quindi nel primo riquadro (con l'audio).
+    private func openInMultiView(_ ch: XtreamLiveStream) {
+        previews.stopAll()          // un flusso alla volta: l'anteprima si chiude subito
+        app.noteRecentChannel(ch.streamId)
+        showMultiView = true
+    }
+    // <<< onda5-social
 
     /// Apre il canale richiesto da un promemoria (`app.pendingLiveStreamID`).
     private func openPending() async {

@@ -92,6 +92,10 @@ struct SettingsView: View {
                     Text("Le liste restano salvate sul telefono: l'app si apre subito e poi le aggiorna da sola quando sono più vecchie del tempo scelto. Puoi aggiornarle a mano anche con ↻ in alto o trascinando la lista verso il basso.")
                 }
 
+                // >>> onda5-social: anteprima tenendo premuto un canale
+                ChannelPreviewSettingsSection()
+                // <<< onda5-social
+
                 Section("Preferiti") {
                     row("Elementi salvati", "\(app.favorites.count)")
                 }
@@ -102,6 +106,13 @@ struct SettingsView: View {
                     } label: {
                         Label("Backup e ripristino", systemImage: "externaldrive")
                     }
+                    // >>> onda5-social: sincronizzazione iPhone ↔ iPad
+                    NavigationLink {
+                        DeviceSyncView()
+                    } label: {
+                        Label("Sincronizza con un altro dispositivo", systemImage: "ipad.and.iphone")
+                    }
+                    // <<< onda5-social
                 }
 
                 Section {

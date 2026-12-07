@@ -60,11 +60,14 @@
     <true/>
     <!-- Chromecast (Google Cast SDK): permesso "Rete locale" e servizi Bonjour (CC1AD845 = Default Media Receiver). -->
     <key>NSLocalNetworkUsageDescription</key>
-    <string>Tecno cerca i Chromecast e le TV con Google Cast sulla tua rete Wi-Fi per trasmettere canali e film.</string>
+    <string>Tecno cerca i Chromecast e le TV con Google Cast sulla tua rete Wi-Fi per trasmettere canali e film, e gli altri tuoi dispositivi con Tecno per sincronizzare preferiti e «Continua a guardare».</string>
     <key>NSBonjourServices</key>
     <array>
         <string>_googlecast._tcp</string>
         <string>_CC1AD845._googlecast._tcp</string>
+        <!-- onda5-social: sincronizzazione fra dispositivi (MultipeerConnectivity) -->
+        <string>_tecno-sync._tcp</string>
+        <string>_tecno-sync._udp</string>
     </array>
 </dict>
 </plist>

@@ -35,6 +35,13 @@ struct IPTVRemoteApp: App {
                 }
                 .onChange(of: app.listScope) { _ in MiniPlayerCenter.shared.stop() }
                 // <<< onda5-mini
+                // >>> onda5-system: widget "Ora in onda" (App Group) e pulsanti del Centro di Controllo.
+                .onAppear {
+                    WidgetSnapshotService.shared.start(app: app)
+                    let state = app
+                    TecnoLinkBridge.handler = { url in _ = DeepLinkRouter.handle(url, app: state) }
+                }
+                // <<< onda5-system
                 // tecno://vpn: ritorno dal Comando Rapido "Attiva VPN" → ricontrolla la VPN.
                 // Gli altri link tecno:// (widget, Siri, Comandi Rapidi): canali, schede,
                 // guida e ricerca (vedi DeepLinkRouter).
@@ -46,6 +53,9 @@ struct IPTVRemoteApp: App {
         // Tornando nell'app (es. da OpenVPN Connect) ricontrolla se la VPN è attiva.
         .onChange(of: scenePhase) { phase in
             if phase == .active { vpn.refreshSoon() }
+            // >>> onda5-system: all'uscita aggiorna i programmi per i widget.
+            if phase == .background { WidgetSnapshotService.shared.writeNow() }
+            // <<< onda5-system
         }
     }
 }

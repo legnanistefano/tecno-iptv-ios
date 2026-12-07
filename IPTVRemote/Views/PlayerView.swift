@@ -1342,6 +1342,13 @@ struct PlayerView: View {
             title: currentTitle, subtitle: subtitle, live: live,
             elapsed: vlc.currentSeconds, duration: vlc.durationSeconds,
             playing: vlc.playing, rate: vlc.rate, artworkURL: logo)
+        // >>> onda5-system: Live Activity / Dynamic Island (solo diretta; si aggiorna solo se cambia qualcosa).
+        LiveActivityManager.shared.playerUpdate(
+            live: live, channelName: currentTitle,
+            channelNumber: (live && index < channels.count) ? channels[index].number : nil,
+            program: nowOnAir, paused: vlc.livePaused, recording: recStart != nil,
+            behindLive: isTimeshifted ? behindLive() : 0, logoURL: logo)
+        // <<< onda5-system
     }
 
     // MARK: - timer di spegnimento
@@ -1561,6 +1568,8 @@ struct PlayerView: View {
         hideTask?.cancel(); zapTask?.cancel(); toastTask?.cancel(); hudTask?.cancel()
         nextTask?.cancel(); tickTask?.cancel(); archiveTask?.cancel()
         sleepTimer = nil; sleepChoice = nil      // il timer di spegnimento vale solo per questo player
+        // onda5-system (merge): con "Riduci" la diretta continua nel mini → la Live Activity resta.
+        if miniHandOff != nil { LiveActivityManager.shared.keepThroughHandOff() }
         NowPlayingService.shared.deactivate()
         PlayerRemote.shared.detach()             // niente più comandi dal Watch verso questo player
         if !live, didBegin, let k = currentResumeKey {
@@ -1586,6 +1595,7 @@ struct PlayerView: View {
         } else {
             vlc.stop()
             vlc.restoreVolume()
+            LiveActivityManager.shared.end()     // onda5-system (merge): "Riduci" non riuscito → via l'attività
         }
         UIApplication.shared.isIdleTimerDisabled = false
         if landscape { OrientationLock.set(.portrait) }

@@ -72,6 +72,9 @@ final class NowPlayingService {
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         artworkKey = nil
         artwork = nil
+        // >>> onda5-system: riproduzione ferma → via anche la Live Activity / Dynamic Island.
+        LiveActivityManager.shared.end()
+        // <<< onda5-system
     }
 
     /// Aggiorna le informazioni mostrate sulla schermata di blocco.

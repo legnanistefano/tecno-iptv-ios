@@ -97,7 +97,7 @@ final class MiniPlayerCenter: ObservableObject {
     /// Tocco sul mini: riapre lo schermo intero con lo stesso lettore.
     func expand() {
         guard let s = session, restoring == nil else { return }
-        release(s)
+        release(s, handOff: true)
         claimed = s.controller
         handedSleepDeadline = s.sleepDeadline
         session = nil
@@ -120,7 +120,7 @@ final class MiniPlayerCenter: ObservableObject {
         claimed = nil
         if let s = session, s.controller === ctl {
             handedSleepDeadline = s.sleepDeadline
-            release(s)
+            release(s, handOff: true)
             session = nil
         }
         return true
@@ -153,7 +153,8 @@ final class MiniPlayerCenter: ObservableObject {
     }
 
     /// Stacca dal lettore tutto ciò che il mini gli aveva agganciato.
-    private func release(_ s: MiniPlayerSession) {
+    /// `handOff`: il lettore passa allo schermo intero e continua (la Live Activity resta).
+    private func release(_ s: MiniPlayerSession, handOff: Bool = false) {
         tickTask?.cancel(); tickTask = nil
         sleepFading = false
         let ctl = s.controller
@@ -161,6 +162,7 @@ final class MiniPlayerCenter: ObservableObject {
         ctl.onEnded = nil
         ctl.onRecordingStopped = nil
         ctl.onTimeshiftLost = nil
+        if handOff { LiveActivityManager.shared.keepThroughHandOff() }   // onda5-system (merge)
         NowPlayingService.shared.deactivate()
         PlayerRemote.shared.detach()
     }
@@ -297,6 +299,20 @@ final class MiniPlayerCenter: ObservableObject {
             title: s.title, subtitle: subtitle, live: s.live,
             elapsed: ctl.currentSeconds, duration: ctl.durationSeconds,
             playing: ctl.playing, rate: ctl.rate, artworkURL: logo)
+        // >>> onda5-system (merge): la Live Activity resta mentre la diretta continua nel mini.
+        var number: Int?
+        var program: EPGProgram?
+        let behind = s.live ? ctl.secondsBehindLive(at: Date()) : 0
+        if s.live, s.channelIndex < s.channels.count {
+            let ch = s.channels[s.channelIndex]
+            number = ch.number
+            program = app?.epg.current(for: ch.epgChannelId, at: Date().addingTimeInterval(-behind))
+        }
+        LiveActivityManager.shared.playerUpdate(
+            live: s.live, channelName: s.title, channelNumber: number,
+            program: program, paused: ctl.livePaused, recording: false,
+            behindLive: (ctl.livePaused || ctl.behindLive > 0) ? behind : 0, logoURL: logo)
+        // <<< onda5-system
     }
 
     /// Ogni secondo: "In riproduzione" e timer di spegnimento.

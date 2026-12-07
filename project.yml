@@ -20,6 +20,9 @@ targets:
     deploymentTarget: "16.0"
     sources:
       - IPTVRemote
+      # >>> onda5-system: codice condiviso con il widget (App Group, Live Activity, snapshot)
+      - Shared
+      # <<< onda5-system
     info:
       path: IPTVRemote/Info.plist
       properties:
@@ -33,6 +36,9 @@ targets:
         # Audio in riproduzione anche a schermo bloccato.
         UIBackgroundModes:
           - audio
+        # >>> onda5-system: Live Activity / Dynamic Island del canale in riproduzione.
+        NSSupportsLiveActivities: true
+        # <<< onda5-system
         # tecno://vpn: il Comando Rapido "Attiva VPN" riporta qui dopo aver acceso la VPN.
         CFBundleURLTypes:
           - CFBundleURLName: it.iptvremote.app
@@ -73,6 +79,10 @@ targets:
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
         ENABLE_BITCODE: NO
         CLANG_CXX_LIBRARY: libc++
+        # >>> onda5-system: App Group "group.it.iptvremote.app" (la CI firma ad-hoc con
+        # questo file; Impactor lo registra come group.it.iptvremote.app.<TEAMID>).
+        CODE_SIGN_ENTITLEMENTS: IPTVRemote/IPTVRemote.entitlements
+        # <<< onda5-system
     dependencies:
       # >>> widget (feat/siri): estensione WidgetKit incorporata in PlugIns/
       - target: TecnoWidget
@@ -113,14 +123,18 @@ targets:
       - sdk: libbz2.tbd
       - sdk: libiconv.tbd
 
-  # >>> widget (feat/siri): estensione WidgetKit "TecnoWidget" (scorciatoie fisse con
-  # link tecno://, nessun App Group). Finisce in IPTVRemote.app/PlugIns/TecnoWidget.appex.
+  # >>> widget (feat/siri): estensione WidgetKit "TecnoWidget" (scorciatoie con link
+  # tecno://; da onda5-system anche programmi dall'App Group, Live Activity e controlli).
+  # Finisce in IPTVRemote.app/PlugIns/TecnoWidget.appex.
   TecnoWidget:
     type: app-extension
     platform: iOS
     deploymentTarget: "16.0"
     sources:
       - TecnoWidget
+      # >>> onda5-system: codice condiviso con l'app (App Group, Live Activity, snapshot)
+      - Shared
+      # <<< onda5-system
     info:
       path: TecnoWidget/Info.plist
       properties:
@@ -141,6 +155,9 @@ targets:
         APPLICATION_EXTENSION_API_ONLY: YES
         ENABLE_BITCODE: NO
         LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks"
+        # >>> onda5-system: stesso App Group dell'app.
+        CODE_SIGN_ENTITLEMENTS: TecnoWidget/TecnoWidget.entitlements
+        # <<< onda5-system
     dependencies:
       - sdk: WidgetKit.framework
       - sdk: SwiftUI.framework

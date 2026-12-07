@@ -33,6 +33,8 @@ struct MultiViewScreen: View {
     /// Riquadro aperto a schermo intero (al ritorno segue l'eventuale cambio canale).
     @State private var fullTileID: UUID?
     @State private var fullOpen = false
+    /// Apertura dello schermo intero in attesa che i flussi dei riquadri si chiudano.
+    @State private var fullOpenTask: Task<Void, Never>?
     /// L'interfaccia era già orizzontale all'apertura: alla chiusura non forzare il verticale.
     @State private var wasLandscape = false
 
@@ -303,6 +305,7 @@ struct MultiViewScreen: View {
         guard !tornDown else { return }
         tornDown = true
         hideTask?.cancel()
+        fullOpenTask?.cancel(); fullOpenTask = nil
         model.stopAll()
         UIApplication.shared.isIdleTimerDisabled = false
         if !wasLandscape { OrientationLock.set(.portrait) }
@@ -326,7 +329,8 @@ struct MultiViewScreen: View {
     }
 
     private func openFullScreen(_ tile: MultiViewTile) {
-        guard !closing, let url = app.client?.playbackURL(live: tile.channel) else { return }
+        guard !closing, fullOpenTask == nil,
+              let url = app.client?.playbackURL(live: tile.channel) else { return }
         let id = tile.channel.streamId
         let list = channels.contains { $0.streamId == id } ? channels : [tile.channel]
         let index = list.firstIndex { $0.streamId == id } ?? 0
@@ -339,7 +343,17 @@ struct MultiViewScreen: View {
         fullTileID = tile.id
         fullOpen = true
         hideTask?.cancel()
-        fullScreen = LiveLaunch(url: url, channels: list, index: index)
+        // Lo stop di VLC è asincrono: se lo schermo intero chiede subito lo stesso
+        // canale, il server vede ancora aperta la connessione del riquadro e rifiuta
+        // la nuova (restava su "riconnessione"; un altro canale invece partiva subito).
+        // Lascia chiudere i flussi dei riquadri prima di riaprire quel canale.
+        let launch = LiveLaunch(url: url, channels: list, index: index)
+        fullOpenTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            fullOpenTask = nil
+            guard !Task.isCancelled, !closing, !tornDown, fullOpen else { return }
+            fullScreen = launch
+        }
     }
 
     private func returnFromFullScreen() {

@@ -44,6 +44,11 @@ final class LiveActivityManager {
     /// Ultimo tentativo di avvio fallito (es. app in background): si riprova dopo un po'.
     private var lastFailure: Date?
     private var cleanedUp = false
+    // >>> onda5-fix
+    /// Canale la cui attività è stata chiusa dall'utente: non si ricrea finché non
+    /// cambia canale o la riproduzione si ferma.
+    private var dismissedChannel: String?
+    // <<< onda5-fix
 
     private init() {}
 
@@ -93,6 +98,7 @@ final class LiveActivityManager {
     /// Termina subito l'attività (riproduzione ferma).
     func end() {
         if keepOnce { keepOnce = false; return }
+        dismissedChannel = nil      // onda5-fix
         lastInfo = nil
         activity = nil
         guard #available(iOS 16.1, *) else { return }
@@ -107,6 +113,18 @@ final class LiveActivityManager {
 
     private func apply(_ info: Info) {
         guard #available(iOS 16.1, *) else { return }
+        // >>> onda5-fix
+        // Attività tolta dall'utente dalla schermata di blocco: niente richiesta nuova
+        // per lo stesso canale (riapparirebbe al tick successivo).
+        if let a = activity as? Activity<TecnoActivityAttributes>, a.activityState == .dismissed {
+            dismissedChannel = lastInfo?.channelName ?? info.channelName
+            activity = nil
+        }
+        if let d = dismissedChannel {
+            if d == info.channelName { return }
+            dismissedChannel = nil
+        }
+        // <<< onda5-fix
         if let a = activity as? Activity<TecnoActivityAttributes>,
            a.activityState != .ended, a.activityState != .dismissed {
             guard info != lastInfo else { return }

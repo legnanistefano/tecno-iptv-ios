@@ -281,7 +281,12 @@ struct LiveTVView: View {
         guard let i = list.firstIndex(where: { $0.id == ch.id }),
               let url = app.client?.playbackURL(live: ch) else { return }
         app.noteRecentChannel(ch.streamId)
-        let lent = adopt ? previews.claim(streamId: ch.streamId, url: url) : nil
+        // >>> onda5-fix
+        // Sempre: anche un tocco normale riprende il lettore dell'anteprima ancora vivo;
+        // altrimenti le anteprime si chiudono subito (un flusso alla volta).
+        let lent = previews.claim(streamId: ch.streamId, url: url)
+        if lent == nil { previews.stopAll() }
+        // <<< onda5-fix
         launch = LiveLaunch(url: url, channels: list, index: i, player: lent)
     }
 

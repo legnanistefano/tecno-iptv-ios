@@ -105,7 +105,8 @@ struct MultiViewScreen: View {
             PlayerView(url: l.url, title: l.channels[l.index].name, live: true,
                        channels: l.channels, channelIndex: l.index,
                        adoptedPlayer: l.player,
-                       onHandBack: l.player == nil ? nil : { c in model.acceptsReturn(of: c) })
+                       // onda5-fix: chiusura sempre presente, così "Riduci" non compare dal multischermo.
+                       onHandBack: { c in l.player != nil && model.acceptsReturn(of: c) })
                 .environmentObject(app)
         }
     }

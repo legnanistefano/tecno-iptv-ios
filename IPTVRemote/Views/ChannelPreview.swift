@@ -200,6 +200,7 @@ struct ChannelPreviewCard: View {
     @State private var vlc: VLCController?
     @State private var vpnBlocked = false
     @State private var noURL = false
+    @State private var miniBusy = false     // onda5-fix: mini-lettore attivo, niente secondo flusso
 
     private let width: CGFloat = 320
     private var height: CGFloat { width * 9 / 16 }
@@ -216,11 +217,12 @@ struct ChannelPreviewCard: View {
                     PreviewStatusOverlay(vlc: vlc)
                 } else {
                     Poster(url: channel.icon, width: 96, height: 96, corner: 14, contentMode: .fit)
-                    if vpnBlocked || noURL {
+                    if vpnBlocked || noURL || miniBusy {
                         VStack {
                             Spacer()
-                            Label(vpnBlocked ? "Anteprima senza VPN non disponibile" : "Anteprima non disponibile",
-                                  systemImage: vpnBlocked ? "lock.shield" : "tv.slash")
+                            Label(miniBusy ? "Anteprima non disponibile con il mini-lettore attivo"
+                                  : (vpnBlocked ? "Anteprima senza VPN non disponibile" : "Anteprima non disponibile"),
+                                  systemImage: miniBusy ? "pip" : (vpnBlocked ? "lock.shield" : "tv.slash"))
                                 .font(.caption)
                                 .foregroundStyle(.white)
                                 .padding(.horizontal, 8).padding(.vertical, 4)
@@ -296,6 +298,13 @@ struct ChannelPreviewCard: View {
             noURL = true
             return
         }
+        // >>> onda5-fix
+        // Un flusso alla volta: con il mini-lettore attivo l'anteprima non apre un secondo flusso.
+        if MiniPlayerCenter.shared.isActive {
+            miniBusy = true
+            return
+        }
+        // <<< onda5-fix
         // Controllo VPN: senza VPN (se richiesta) niente flusso aperto dall'anteprima.
         if VPNMonitor.shared.needsGate(for: url) {
             vpnBlocked = true

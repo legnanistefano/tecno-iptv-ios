@@ -73,7 +73,7 @@ struct PlayerView: View {
         // >>> onda5-mini
         // Stesso canale che suona nel mini-lettore: il player ne prende il lettore (niente riapertura).
         let fromMini = adoptedPlayer == nil ? MiniPlayerCenter.shared.claim(url: url, live: live) : nil
-        _vlc = StateObject(wrappedValue: adoptedPlayer ?? fromMini ?? VLCController())
+        _vlc = StateObject(wrappedValue: adoptedPlayer ?? fromMini ?? VLCController(normalizeAudio: VLCController.audioNormalizeEnabled))
         // <<< onda5-mini
     }
 
@@ -1432,7 +1432,8 @@ struct PlayerView: View {
 
     /// Scadenza: volume a zero in ~5 s, stop, chiusura del player.
     private func performSleep() {
-        guard !sleepFading else { return }
+        // onda5-fix: in passaggio al mini il timer lo gestisce MiniPlayerCenter.
+        guard !sleepFading, miniHandOff == nil else { return }
         sleepFading = true
         sleepTimer = nil
         sleepChoice = nil
@@ -1447,7 +1448,8 @@ struct PlayerView: View {
     private func finishSleep() {
         // Player già chiuso durante la dissolvenza (teardown stacca onEnded): il lettore
         // può essere tornato al multischermo, non va fermato.
-        guard vlc.onEnded != nil else { sleepFading = false; return }
+        // onda5-fix: anche se il lettore è passato al mini (che riaggancia onEnded).
+        guard miniHandOff == nil, vlc.onEnded != nil else { sleepFading = false; return }
         // Salva il punto raggiunto prima di fermare (dopo lo stop VLC non lo sa più).
         if !live, didBegin, !inSystemPlayer, let k = currentResumeKey, !currentEnded {
             let s = vlc.currentSeconds
@@ -1613,6 +1615,7 @@ struct PlayerView: View {
             && !castTookOver && !CastManager.shared.isCasting
             && !vlc.recording && recStart == nil && recSession == nil
             && archiveStart == nil && archiveTask == nil && !sleepFading
+            && nextCountdown == nil && !currentEnded      // onda5-fix: contenuto finito
     }
 
     /// Chiude lo schermo intero senza fermare: il lettore passa al mini-lettore.
@@ -1622,12 +1625,17 @@ struct PlayerView: View {
         cancelNextEpisode()
         let i = live ? (playingIndex ?? index) : index
         let t = (live && i < channels.count) ? channels[i].name : currentTitle
+        // onda5-fix: "fine programma"/"fine film" seguono la riproduzione anche nel mini.
+        var follows = false
+        if case .programEnd? = sleepTimer { follows = true }
+        if case .contentEnd? = sleepTimer { follows = true }
         miniHandOff = MiniPlayerSession(
             controller: vlc, url: vlc.sourceURL ?? url, title: t, live: live,
             resumeKey: currentResumeKey,
             channels: channels, channelIndex: i,
             episodes: episodes, episodeIndex: epIndex,
-            sleepDeadline: sleepDeadline)
+            sleepDeadline: sleepDeadline,
+            sleepFollowsPlayback: follows)
         dismiss()
     }
     // <<< onda5-mini

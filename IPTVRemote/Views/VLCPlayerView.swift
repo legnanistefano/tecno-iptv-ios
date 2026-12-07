@@ -72,7 +72,7 @@ final class VLCController: NSObject, ObservableObject {
 
     // >>> onda5-player
     /// Lettore libVLC. Con "Volume uniforme" attivo nasce con il compressore audio
-    /// (vedi `VLCController.makePlayer()`): vale dalla prossima apertura del lettore.
+    /// (vedi `VLCController.makePlayer(normalize:)`): vale dalla prossima apertura del lettore.
     let player: VLCMediaPlayer
     /// Il lettore è nato con il filtro compressore attivo (opzione dell'istanza libVLC).
     private let compressorInInstance: Bool
@@ -182,15 +182,22 @@ final class VLCController: NSObject, ObservableObject {
         SubtitleSize(rawValue: UserDefaults.standard.integer(forKey: "subtitleScale")) ?? .normal
     }
 
-    override init() {
-        // >>> onda5-player
-        let made = VLCController.makePlayer()
+    // >>> onda5-fix
+    /// `normalizeAudio`: istanza libVLC propria con il compressore ("Volume uniforme").
+    /// Solo lo schermo intero la chiede: riquadri del multischermo e anteprime (muti)
+    /// restano sull'istanza condivisa, più leggera.
+    init(normalizeAudio: Bool) {
+        let made = VLCController.makePlayer(normalize: normalizeAudio)
         player = made.player
         compressorInInstance = made.compressor
-        // <<< onda5-player
         super.init()
         player.delegate = self
     }
+
+    override convenience init() {
+        self.init(normalizeAudio: false)
+    }
+    // <<< onda5-fix
 
     deinit { watchTimer?.invalidate() }
 
@@ -711,6 +718,8 @@ final class VLCController: NSObject, ObservableObject {
     /// nome suo ("vlc-record-…"), che viene rinominato quando si ferma.
     func startRecording(in directory: URL) -> Bool {
         guard !recording, player.media != nil, !userStopped else { return false }
+        // onda5-fix: senza traccia video il file registrato perderebbe il video.
+        if audioOnly { setAudioOnly(false) }
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let ok = player.startRecording(atPath: directory.path)
         recording = ok
@@ -1036,8 +1045,8 @@ extension VLCController {
     /// non c'è, VLC lo salta e l'audio resta normale.
     /// Niente `normvol` in catena: sommato al compressore "pompa" il volume, e la lista
     /// di filtri con ":" dentro il valore di un'opzione è ambigua.
-    static func makePlayer() -> (player: VLCMediaPlayer, compressor: Bool) {
-        if audioNormalizeEnabled {
+    static func makePlayer(normalize: Bool) -> (player: VLCMediaPlayer, compressor: Bool) {
+        if normalize {
             return (VLCMediaPlayer(options: ["--audio-filter=compressor"]), true)
         }
         return (VLCMediaPlayer(), false)

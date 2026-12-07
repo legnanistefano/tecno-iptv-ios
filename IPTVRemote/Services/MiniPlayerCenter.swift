@@ -19,6 +19,11 @@ struct MiniPlayerSession: Identifiable {
     var episodeIndex: Int = 0
     /// Timer di spegnimento ereditato dallo schermo intero (nil = spento).
     var sleepDeadline: Date?
+    // >>> onda5-fix
+    /// Timer "fine programma"/"fine film": la scadenza segue la riproduzione
+    /// (in pausa si sposta in avanti invece di scattare).
+    var sleepFollowsPlayback = false
+    // <<< onda5-fix
 }
 
 /// Mini-lettore in-app: il lettore VLC dello schermo intero, ridotto con "Riduci",
@@ -108,7 +113,9 @@ final class MiniPlayerCenter: ObservableObject {
     /// sana), il suo lettore passa al player invece di riaprire il flusso.
     /// Non pubblica nulla: si può chiamare durante la costruzione della vista.
     func claim(url: URL, live: Bool) -> VLCController? {
-        guard live, let s = session, s.live, s.controller.canHandOver(url: url) else { return nil }
+        // onda5-fix: anche in pausa o in differita (continuingFromMini le gestisce).
+        guard live, let s = session, s.live, s.controller.isRunning, !s.controller.failed,
+              s.controller.sourceURL == url else { return nil }
         claimed = s.controller
         return s.controller
     }
@@ -324,12 +331,24 @@ final class MiniPlayerCenter: ObservableObject {
                 if Task.isCancelled { break }
                 guard let self else { break }
                 self.updateNowPlaying()
+                self.slideSleepWhilePaused()     // onda5-fix
                 self.checkSleep()
             }
         }
     }
 
     // MARK: - timer di spegnimento (ereditato dallo schermo intero)
+
+    // >>> onda5-fix
+    /// "Fine programma"/"fine film" con il lettore fermo: la scadenza si sposta di un
+    /// secondo a ogni tick (anche la differita della diretta in pausa cresce così).
+    private func slideSleepWhilePaused() {
+        guard var s = session, s.sleepFollowsPlayback, let d = s.sleepDeadline,
+              !sleepFading, !s.controller.playing else { return }
+        s.sleepDeadline = d.addingTimeInterval(1)
+        session = s
+    }
+    // <<< onda5-fix
 
     private func checkSleep() {
         guard let s = session, let d = s.sleepDeadline, !sleepFading, d <= Date() else { return }

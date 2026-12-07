@@ -237,6 +237,13 @@ struct MovieDetailView: View {
     private func play() {
         let ext = info?.containerExtension ?? movie.containerExtension
         app.noteWatching(resumeKey, title: movie.name, poster: info?.cover ?? movie.icon, kind: "movie", ext: ext)
+        // >>> onda5-player: dati per i sottotitoli online (OpenSubtitles)
+        let cleaned = OpenSubtitlesService.cleanTitle(movie.name)
+        let tmdb = info?.details?.tmdbId.flatMap { ($0.isEmpty || $0 == "0") ? nil : $0 }
+        SubtitleContextStore.shared.set(
+            SubtitleSearchContext(title: cleaned.title, year: info?.details?.year ?? cleaned.year, tmdbId: tmdb),
+            for: resumeKey)
+        // <<< onda5-player
         // Se è stato scaricato, riproduci il FILE LOCALE (niente rete).
         if let local = downloads.localURL(for: resumeKey) { playURL = local; return }
         guard let url = app.client?.movieURL(streamId: movie.streamId, ext: ext) else { return }

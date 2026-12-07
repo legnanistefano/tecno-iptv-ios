@@ -100,7 +100,7 @@ struct BackupView: View {
         Section {
             Toggle("Includi account e password", isOn: $includeAccounts)
             if includeAccounts {
-                Label("Il file conterrà server, nomi utente, password e link delle liste M3U in chiaro: chi lo apre può usare i tuoi abbonamenti. Conservalo in un posto sicuro e non inviarlo a nessuno.",
+                Label("Il file conterrà server, nomi utente, password e link delle liste M3U (e la chiave OpenSubtitles) in chiaro: chi lo apre può usare i tuoi abbonamenti. Conservalo in un posto sicuro e non inviarlo a nessuno.",
                       systemImage: "exclamationmark.triangle.fill")
                     .font(.footnote)
                     .foregroundStyle(.orange)

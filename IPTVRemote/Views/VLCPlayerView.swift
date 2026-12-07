@@ -70,7 +70,20 @@ private final class OnceCallback {
 /// tracce audio e sottotitoli, formato video, cambio canale istantaneo.
 final class VLCController: NSObject, ObservableObject {
 
-    let player = VLCMediaPlayer()
+    // >>> onda5-player
+    /// Lettore libVLC. Con "Volume uniforme" attivo nasce con il compressore audio
+    /// (vedi `VLCController.makePlayer()`): vale dalla prossima apertura del lettore.
+    let player: VLCMediaPlayer
+    /// Il lettore è nato con il filtro compressore attivo (opzione dell'istanza libVLC).
+    private let compressorInInstance: Bool
+    /// Modalità "Solo audio": traccia video spenta (indice -1), si mantiene cambiando canale.
+    @Published private(set) var audioOnly = false
+    /// Traccia video attiva prima del "Solo audio" (per riaccenderla).
+    private var audioOnlySavedTrack: Int32?
+    /// Sottotitolo esterno scaricato (OpenSubtitles) e flusso a cui appartiene:
+    /// rimesso come `:sub-file` quando il media viene ricreato (riconnessione).
+    private var externalSubtitle: (file: URL, source: URL)?
+    // <<< onda5-player
 
     @Published var buffering = true
     @Published var playing = false
@@ -170,6 +183,11 @@ final class VLCController: NSObject, ObservableObject {
     }
 
     override init() {
+        // >>> onda5-player
+        let made = VLCController.makePlayer()
+        player = made.player
+        compressorInInstance = made.compressor
+        // <<< onda5-player
         super.init()
         player.delegate = self
     }
@@ -199,6 +217,7 @@ final class VLCController: NSObject, ObservableObject {
         buffering = true
         endedFired = false
         savedVideoTrack = nil
+        audioOnlySavedTrack = nil      // onda5-player: indici delle tracce validi solo per il media precedente
         resetTimeshift()
         player.media = makeMedia(url: url, live: live)
         beginAttempt()
@@ -255,6 +274,19 @@ final class VLCController: NSObject, ObservableObject {
         if subtitleSize != .normal {
             m.addOption(":sub-text-scale=\(subtitleSize.rawValue)")
         }
+        // >>> onda5-player
+        // Volume uniforme: se l'istanza libVLC è nata senza il compressore (impostazione
+        // attivata dopo l'apertura del lettore) si prova anche come opzione del media.
+        // In libVLC 3 l'uscita audio legge "audio-filter" dal lettore, non dal media:
+        // l'opzione può essere ignorata, ma non fa danni (un modulo assente viene saltato).
+        if !compressorInInstance && VLCController.audioNormalizeEnabled {
+            m.addOption(":audio-filter=compressor")
+        }
+        // Sottotitolo scaricato per questo stesso flusso: resta anche dopo una riconnessione.
+        if let ext = externalSubtitle, ext.source == url {
+            m.addOption(":sub-file=\(ext.file.path)")
+        }
+        // <<< onda5-player
         return m
     }
 
@@ -716,6 +748,14 @@ final class VLCController: NSObject, ObservableObject {
 
     func enterForeground() {
         inBackground = false
+        // >>> onda5-player
+        // "Solo audio": il video resta spento, la traccia salvata serve per riaccenderlo dopo.
+        if audioOnly {
+            if let t = savedVideoTrack, audioOnlySavedTrack == nil { audioOnlySavedTrack = t }
+            savedVideoTrack = nil
+            return
+        }
+        // <<< onda5-player
         if let t = savedVideoTrack {
             savedVideoTrack = nil
             player.currentVideoTrackIndex = t
@@ -925,8 +965,10 @@ extension VLCController: VLCMediaPlayerDelegate {
                 // Prima del vout VLC ignora aspect/crop: ri-applica qui.
                 self.applyVideoFit(self.fit)
                 self.refreshTracks()
+                self.applyAudioOnlyIfNeeded()      // onda5-player
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
                     self?.refreshTracks()
+                    self?.applyAudioOnlyIfNeeded()  // onda5-player: le tracce video arrivano dopo .playing
                     // Le tracce video arrivano dopo .playing: con lo schermo bloccato spegnile ora.
                     self?.disableVideoForBackground()
                 }
@@ -975,6 +1017,79 @@ extension VLCController: VLCMediaPlayerDelegate {
         }
     }
 }
+
+// >>> onda5-player
+// MARK: - Solo audio, volume uniforme, sottotitoli esterni
+
+extension VLCController {
+    /// Chiave dell'impostazione "Volume uniforme" (Impostazioni › Audio).
+    static let audioNormalizeKey = "audioNormalize"
+
+    static var audioNormalizeEnabled: Bool {
+        UserDefaults.standard.bool(forKey: audioNormalizeKey)
+    }
+
+    /// Crea il lettore libVLC. Con "Volume uniforme" attivo usa un'istanza libVLC propria
+    /// con `--audio-filter=compressor` (compressore dinamico di VLC 3: abbassa i picchi,
+    /// es. la pubblicità più forte del film). In libVLC 3 i filtri audio si leggono
+    /// dall'oggetto lettore, quindi questa è la forma che funziona davvero; se il modulo
+    /// non c'è, VLC lo salta e l'audio resta normale.
+    /// Niente `normvol` in catena: sommato al compressore "pompa" il volume, e la lista
+    /// di filtri con ":" dentro il valore di un'opzione è ambigua.
+    static func makePlayer() -> (player: VLCMediaPlayer, compressor: Bool) {
+        if audioNormalizeEnabled {
+            return (VLCMediaPlayer(options: ["--audio-filter=compressor"]), true)
+        }
+        return (VLCMediaPlayer(), false)
+    }
+
+    /// Accende/spegne la modalità "Solo audio" senza riaprire il flusso.
+    func setAudioOnly(_ on: Bool) {
+        guard on != audioOnly else { return }
+        audioOnly = on
+        if on {
+            applyAudioOnlyIfNeeded()
+        } else {
+            let valid = ((player.videoTrackIndexes as? [NSNumber]) ?? []).map { $0.int32Value }.filter { $0 >= 0 }
+            var target: Int32?
+            if let t = audioOnlySavedTrack, valid.contains(t) { target = t } else { target = valid.first }
+            audioOnlySavedTrack = nil
+            savedVideoTrack = nil
+            if let t = target, player.currentVideoTrackIndex < 0 {
+                player.currentVideoTrackIndex = t
+                // Il nuovo vout riparte senza formato: ri-applicalo.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+                    guard let self, !self.audioOnly else { return }
+                    self.applyVideoFit(self.fit)
+                }
+            }
+        }
+    }
+
+    /// Spegne la traccia video se il "Solo audio" è attivo (anche dopo zapping/riconnessione).
+    func applyAudioOnlyIfNeeded() {
+        guard audioOnly, player.media != nil else { return }
+        let t = player.currentVideoTrackIndex
+        guard t >= 0 else { return }
+        if audioOnlySavedTrack == nil { audioOnlySavedTrack = t }
+        player.currentVideoTrackIndex = -1
+    }
+
+    /// Carica un file di sottotitoli scaricato e lo seleziona.
+    func addExternalSubtitle(_ file: URL) {
+        if let src = sourceURL { externalSubtitle = (file, src) }
+        _ = player.addPlaybackSlave(file, type: .subtitle, enforce: true)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in self?.refreshTracks() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in self?.refreshTracks() }
+    }
+
+    /// Ci sono tracce di sottotitoli vere (esclusa la voce "Disattiva", indice -1)?
+    var hasSubtitleTracks: Bool {
+        let idx = (player.videoSubTitlesIndexes as? [NSNumber]) ?? []
+        return idx.contains { $0.int32Value >= 0 }
+    }
+}
+// <<< onda5-player
 
 /// Contenitore UIKit: ospita la superficie (persistente) del lettore a tutta dimensione.
 final class VLCHostView: UIView {

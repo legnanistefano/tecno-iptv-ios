@@ -164,13 +164,16 @@ enum BackupValue: Codable, Equatable, Sendable {
 struct BackupAccounts: Codable, Sendable {
     var active: XtreamAccount?
     var saved: [XtreamAccount]
+    /// onda5-player: chiave API di OpenSubtitles (Portachiavi), solo con account e password.
+    var openSubtitlesKey: String?
 
-    init(active: XtreamAccount?, saved: [XtreamAccount]) {
+    init(active: XtreamAccount?, saved: [XtreamAccount], openSubtitlesKey: String? = nil) {
         self.active = active
         self.saved = saved
+        self.openSubtitlesKey = openSubtitlesKey
     }
 
-    private enum CodingKeys: String, CodingKey { case active, saved }
+    private enum CodingKeys: String, CodingKey { case active, saved, openSubtitlesKey }
 
     /// Tollerante: un account illeggibile viene saltato, gli altri restano.
     init(from decoder: Decoder) throws {
@@ -178,12 +181,14 @@ struct BackupAccounts: Codable, Sendable {
         active = try? c.decode(XtreamAccount.self, forKey: .active)
         let list = (try? c.decode([BackupLossy<XtreamAccount>].self, forKey: .saved)) ?? []
         saved = list.compactMap { $0.value }
+        openSubtitlesKey = try? c.decodeIfPresent(String.self, forKey: .openSubtitlesKey)
     }
 
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encodeIfPresent(active, forKey: .active)
         try c.encode(saved, forKey: .saved)
+        try c.encodeIfPresent(openSubtitlesKey, forKey: .openSubtitlesKey)
     }
 }
 
@@ -368,7 +373,10 @@ enum BackupKeys {
         "vpnCheckMode", "vpnActivationMethod", "vpnShortcutName", // VPNMonitor
         reminderLead,                                             // ReminderManager
         "sortLive", "sortVOD", "sortSeries",                      // @AppStorage delle liste
-        "downloadsWiFiOnly"
+        "downloadsWiFiOnly",
+        // >>> onda5-player
+        "audioNormalize", "subtitleLanguage", "subtitleAutoSearch"
+        // <<< onda5-player
     ]
 
     /// Prefissi delle impostazioni, così anche le chiavi aggiunte in futuro finiscono nel backup.
@@ -412,6 +420,10 @@ enum BackupKeys {
             return .int
         case "parentalEnabled", "downloadsWiFiOnly": return .bool
         case "liveFormat", "vpnShortcutName", "parentalPIN", lastLiveChannel: return .string
+        // >>> onda5-player
+        case "audioNormalize", "subtitleAutoSearch": return .bool
+        case "subtitleLanguage": return .string
+        // <<< onda5-player
         default: return .any
         }
     }
@@ -576,7 +588,9 @@ enum BackupService {
                 .flatMap { try? JSONDecoder().decode([XtreamAccount].self, from: $0) } ?? []
             let active = Keychain.load()
                 .flatMap { try? JSONDecoder().decode(XtreamAccount.self, from: $0) }
-            accounts = BackupAccounts(active: active, saved: saved)
+            // onda5-player: la chiave OpenSubtitles viaggia solo insieme alle password.
+            let osKey = OpenSubtitlesSettings.apiKey
+            accounts = BackupAccounts(active: active, saved: saved, openSubtitlesKey: osKey.isEmpty ? nil : osKey)
         }
         return BackupFile(createdAt: Date(), appVersion: appVersion, prefs: prefs, accounts: accounts)
     }
@@ -795,6 +809,11 @@ enum BackupService {
 
         if options.restoreAccounts, let acc = file.accounts {
             report.accountsRestored = restoreAccounts(acc, merge: merge, app: app)
+            // >>> onda5-player: chiave OpenSubtitles (con "Unisci" resta quella già presente)
+            if let k = acc.openSubtitlesKey, !k.isEmpty, !(merge && OpenSubtitlesSettings.hasKey) {
+                OpenSubtitlesSettings.apiKey = k
+            }
+            // <<< onda5-player
         }
 
         // Tutto ciò che AppState tiene in memoria (preferiti, ripresa, PIN, account, recenti, categorie).

@@ -10,7 +10,7 @@ struct SystemFeaturesSection: View {
     var body: some View {
         Section {
             Toggle(isOn: $liveActivityOn) {
-                Label("Canale in diretta", systemImage: "iphone")
+                Label("Attività in tempo reale", systemImage: "dot.radiowaves.left.and.right")
             }
             .onChange(of: liveActivityOn) { on in
                 if !on { LiveActivityManager.shared.end() }
@@ -29,7 +29,7 @@ struct SystemFeaturesSection: View {
         } header: {
             Text("Dynamic Island e schermata di blocco")
         } footer: {
-            Text("Mentre guardi un canale in diretta, la Dynamic Island e la schermata di blocco mostrano canale, programma in onda e tempo che manca. I widget \"Ora in onda\" mostrano i programmi dei preferiti; senza App Group (dipende dalla firma) restano le scorciatoie fisse.")
+            Text("Mentre guardi un canale in diretta, la Dynamic Island e la schermata di blocco mostrano canale, programma in onda e tempo che manca. I widget \"Ora in onda\" mostrano i programmi dei preferiti; senza App Group (dipende dalla firma) restano le scorciatoie fisse.\n\nSu iOS 18 puoi aggiungere \"Ultimo canale\" e \"Guida TV\" al Centro di Controllo: apri il Centro di Controllo, tieni premuto uno spazio vuoto › Aggiungi un controllo › Tecno.")
         }
     }
 

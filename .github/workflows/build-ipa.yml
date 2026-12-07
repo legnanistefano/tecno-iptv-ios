@@ -238,6 +238,12 @@ jobs:
           rm -rf build/no-watch && mkdir -p build/no-watch
           cp -R build/Payload build/no-watch/
           rm -rf build/no-watch/Payload/*.app/Watch
+          # onda5-fix: la firma ad-hoc sigillava anche Watch/; tolta la cartella si rifirma
+          # l'app esterna (widget e framework sono gia' firmati) e si verifica il sigillo.
+          codesign -f -s - --entitlements IPTVRemote/IPTVRemote.entitlements build/no-watch/Payload/IPTVRemote.app
+          codesign --verify --deep --strict build/no-watch/Payload/IPTVRemote.app || { echo "ERRORE: firma non valida in Tecno-unsigned.ipa"; exit 1; }
+          ENT_NW=$(codesign -d --entitlements :- build/no-watch/Payload/IPTVRemote.app 2>/dev/null || true)
+          grep -q 'group.it.iptvremote.app' <<< "$ENT_NW" || { echo "ERRORE: Tecno-unsigned.ipa senza App Group nelle entitlement"; exit 1; }
           (cd build/no-watch && zip -qr -9 ../Tecno-unsigned.ipa Payload)
 
           # 3) Ripiego per Impactor: senza widget E senza Watch.

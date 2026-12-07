@@ -72,12 +72,23 @@ final class DeviceSyncService: NSObject, ObservableObject {
     private var sent = false
     private var received = false
     private var merged = false
+    // onda5-fix: invito in arrivo (per scartare quelli scaduti) e attesa massima di una risposta.
+    private var invitationID: UUID?
+    private var invitationDate: Date?
+    private var timeoutTask: Task<Void, Never>?
+
+    /// Nome con cui gli altri vedono questo dispositivo (es. "iPhone · 3F2A").
+    var ownName: String { me.displayName }
 
     override init() {
         var name = UIDevice.current.name.trimmingCharacters(in: .whitespacesAndNewlines)
         if name.isEmpty { name = UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone" }
+        // Da iOS 16 il nome è quello generico ("iPhone"): un codice corto e stabile
+        // distingue i dispositivi nella lista e nella richiesta di conferma.
+        let tag = UIDevice.current.identifierForVendor.map { String($0.uuidString.prefix(4)) } ?? ""
         // displayName: al massimo 63 byte in UTF-8.
-        while name.utf8.count > 60 { name.removeLast() }
+        while name.utf8.count > 52 { name.removeLast() }
+        if !tag.isEmpty { name += " · \(tag)" }
         me = MCPeerID(displayName: name)
         super.init()
     }
@@ -112,6 +123,10 @@ final class DeviceSyncService: NSObject, ObservableObject {
         invitationHandler = nil
         invitingPeer = nil
         invitation = nil
+        invitationID = nil
+        invitationDate = nil
+        timeoutTask?.cancel()
+        timeoutTask = nil
         session?.delegate = nil
         session?.disconnect()
         session = nil
@@ -143,11 +158,15 @@ final class DeviceSyncService: NSObject, ObservableObject {
         partner = peer
         status = .inviting(peer.displayName)
         br.invitePeer(peer, to: s, withContext: nil, timeout: 30)
+        startTimeout(for: peer)
     }
 
     /// Risposta dell'utente all'invito in arrivo.
     func respond(accept: Bool) {
         invitation = nil
+        let date = invitationDate
+        invitationID = nil
+        invitationDate = nil
         guard let handler = invitationHandler, let peer = invitingPeer else { return }
         invitationHandler = nil
         invitingPeer = nil
@@ -155,11 +174,46 @@ final class DeviceSyncService: NSObject, ObservableObject {
             handler(false, nil)
             return
         }
+        // onda5-fix: dopo 30 s chi ha invitato ha già rinunciato, nessuno si collegherebbe.
+        if let date, Date().timeIntervalSince(date) > 30 {
+            handler(false, nil)
+            status = .failed("La richiesta di «\(peer.displayName)» è scaduta: inviala di nuovo dall'altro dispositivo.")
+            return
+        }
         newSession()
         guard let s = session else { handler(false, nil); return }
         partner = peer
         status = .connecting(peer.displayName)
         handler(true, s)
+        startTimeout(for: peer)
+    }
+
+    /// L'avviso dell'invito si è chiuso: se non è passato da un pulsante (risposta già
+    /// data), l'invito va rifiutato, altrimenti il servizio resterebbe bloccato.
+    /// Il controllo è rimandato di poco: il pulsante dell'avviso può arrivare dopo la chiusura.
+    func invitationDismissed() {
+        guard let id = invitationID else { return }
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            guard let self = self, self.invitationID == id, self.invitationHandler != nil else { return }
+            self.respond(accept: false)
+        }
+    }
+
+    /// Nessun collegamento entro 35 s dall'invito o dall'accettazione: si sblocca il servizio.
+    private func startTimeout(for peer: MCPeerID) {
+        timeoutTask?.cancel()
+        timeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 35_000_000_000)
+            guard !Task.isCancelled, let self = self, self.partner == peer, !self.sent else { return }
+            switch self.status {
+            case .inviting, .connecting:
+                self.status = .failed("Nessuna risposta da «\(peer.displayName)».")
+                self.newSession()
+            default:
+                break
+            }
+        }
     }
 
     private func receivedInvitation(from peer: MCPeerID, handler: @escaping (Bool, MCSession?) -> Void) {
@@ -170,7 +224,10 @@ final class DeviceSyncService: NSObject, ObservableObject {
         }
         invitationHandler = handler
         invitingPeer = peer
-        invitation = DeviceSyncInvitation(name: peer.displayName)
+        let inv = DeviceSyncInvitation(name: peer.displayName)
+        invitationID = inv.id
+        invitationDate = Date()
+        invitation = inv
     }
 
     // MARK: scambio

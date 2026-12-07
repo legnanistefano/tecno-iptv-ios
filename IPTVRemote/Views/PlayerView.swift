@@ -1076,7 +1076,7 @@ struct PlayerView: View {
         let target = index
         let ch = channels[target]
         currentTitle = ch.name
-        showToast("\(target + 1) · \(ch.name)")
+        showToast("\(ChannelKeypad.displayNumber(of: ch, position: target)) · \(ch.name)")
         // Breve attesa: premendo più volte di fila si salta ai canali successivi
         // senza aprire ogni flusso intermedio.
         zapTask?.cancel()
@@ -1564,7 +1564,8 @@ struct PlayerView: View {
         // >>> onda5-player
         autoSubs.cancel()
         // Il lettore può tornare al multischermo: lì il video deve vedersi.
-        if vlc.audioOnly { vlc.setAudioOnly(false) }
+        // Con "Riduci" invece il "Solo audio" resta acceso anche nel mini-lettore.
+        if vlc.audioOnly && miniHandOff == nil { vlc.setAudioOnly(false) }
         // <<< onda5-player
         finishRecording(notify: false)
         hideTask?.cancel(); zapTask?.cancel(); toastTask?.cancel(); hudTask?.cancel()
@@ -1650,7 +1651,7 @@ struct PlayerView: View {
             return
         }
         if i == index {
-            showToast("\(i + 1) · \(channels[i].name)")
+            showToast("\(ChannelKeypad.displayNumber(of: channels[i], position: i)) · \(channels[i].name)")
             return
         }
         zap(i - index)

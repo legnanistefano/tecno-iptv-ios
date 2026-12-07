@@ -30,6 +30,33 @@ struct MiniPlayerOverlay: View {
     }
 }
 
+// >>> onda5-mini
+/// Spazio in fondo alle schede mentre il mini-lettore è aperto: le ultime righe delle
+/// liste (e i pulsanti in fondo ai dettagli) restano raggiungibili sopra la scheda.
+private struct MiniPlayerInset: ViewModifier {
+    @ObservedObject var center: MiniPlayerCenter
+
+    func body(content: Content) -> some View {
+        content.safeAreaInset(edge: .bottom, spacing: 0) {
+            if center.isActive {
+                // Riquadro (81 pt di video + 16 di padding) più il margine sopra la tab bar.
+                Color.clear
+                    .frame(height: 104)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
+    }
+}
+
+extension View {
+    /// Riserva in basso lo spazio del mini-lettore quando è aperto.
+    func miniPlayerInset(_ center: MiniPlayerCenter) -> some View {
+        modifier(MiniPlayerInset(center: center))
+    }
+}
+// <<< onda5-mini
+
 /// Riquadro del mini-lettore: video vivo 16:9, titolo, play/pausa e chiudi.
 /// Tocco = schermo intero; trascina in giù = chiudi.
 private struct MiniPlayerCard: View {
@@ -92,6 +119,8 @@ private struct MiniPlayerCard: View {
         .accessibilityElement(children: .contain)
         .accessibilityAddTraits(.isButton)
         .accessibilityHint("Tocca per tornare a schermo intero")
+        // VoiceOver: il contenitore non si attiva col doppio tocco, l'azione sì.
+        .accessibilityAction(named: Text("Schermo intero")) { center.expand() }
     }
 
     private var isPaused: Bool {
@@ -102,6 +131,13 @@ private struct MiniPlayerCard: View {
         ZStack {
             Color.black
             VLCVideoSurface(controller: controller)
+            if controller.audioOnly {
+                // "Solo audio": il video non è decodificato, al suo posto un'icona.
+                Color.black
+                Image(systemName: "waveform")
+                    .font(.system(size: 28, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.85))
+            }
             if controller.failed {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .foregroundStyle(.orange)

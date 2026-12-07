@@ -6,10 +6,19 @@ import XtreamKit
 enum ChannelKeypad {
     /// Numero digitato → posizione nella lista: prima il numero del canale (campo `num`
     /// di Xtream), altrimenti la posizione 1-based nella lista corrente.
+    /// La posizione vale solo se la lista non ha numeri: con canali numerati un numero
+    /// che manca qui non deve portare a un canale qualsiasi.
     static func index(for number: Int, in channels: [XtreamLiveStream]) -> Int? {
         if let i = channels.firstIndex(where: { $0.number == number }) { return i }
+        if channels.contains(where: { ($0.number ?? 0) > 0 }) { return nil }
         if number >= 1 && number <= channels.count { return number - 1 }
         return nil
+    }
+
+    /// Numero da mostrare nel toast: quello del canale, altrimenti la posizione 1-based.
+    static func displayNumber(of channel: XtreamLiveStream, position: Int) -> Int {
+        if let n = channel.number, n > 0 { return n }
+        return position + 1
     }
 }
 

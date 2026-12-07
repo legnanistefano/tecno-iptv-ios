@@ -35,12 +35,20 @@ struct OnAirProvider: TimelineProvider {
             return
         }
         var entries = [OnAirEntry(date: now, snapshot: snap)]
-        let changes = snap.changeDates(after: now, limit: 60)
+        let limit = 60
+        let changes = snap.changeDates(after: now, limit: limit)
         for d in changes {
             entries.append(OnAirEntry(date: d, snapshot: snap))
         }
-        // Finita la guida salvata si riprova più tardi (l'app la riscrive quando si apre).
-        let next = (changes.last ?? now).addingTimeInterval(30 * 60)
+        // onda5-fix: elenco tagliato → si ricarica proprio all'ultima voce (oltre ci sono
+        // altri cambi di programma). Guida salvata esaurita → si riprova di rado: l'app
+        // ricarica comunque i widget quando riscrive la fotografia.
+        let next: Date
+        if let last = changes.last {
+            next = changes.count >= limit ? last : last.addingTimeInterval(30 * 60)
+        } else {
+            next = now.addingTimeInterval(3 * 3600)
+        }
         completion(Timeline(entries: entries, policy: .after(next)))
     }
 }

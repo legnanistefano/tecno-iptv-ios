@@ -109,6 +109,20 @@ final class LiveActivityManager {
         }
     }
 
+    // >>> onda5-fix
+    /// All'avvio dell'app: chiude le attività rimaste da un avvio precedente (app chiusa
+    /// dal sistema o dall'utente mentre la diretta suonava, crash). Senza questo restano
+    /// sulla schermata di blocco finché non parte un'altra diretta.
+    func endOrphans() {
+        guard activity == nil, !cleanedUp else { return }
+        guard #available(iOS 16.1, *) else { return }
+        cleanedUp = true
+        let old = Activity<TecnoActivityAttributes>.activities
+        guard !old.isEmpty else { return }
+        Task { for a in old { await Self.endNow(a) } }
+    }
+    // <<< onda5-fix
+
     // MARK: - ActivityKit
 
     private func apply(_ info: Info) {

@@ -25,6 +25,8 @@ struct DeviceSyncView: View {
                         .font(.subheadline)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+                // onda5-fix: lo stesso codice compare sull'altro dispositivo, per riconoscersi.
+                LabeledContent("Questo dispositivo", value: sync.ownName)
             } header: {
                 Text("Stato")
             }
@@ -98,7 +100,7 @@ struct DeviceSyncView: View {
         .onChange(of: sync.report) { r in if r != nil { prepareFile() } }
         .alert("Sincronizzare con «\(sync.invitation?.name ?? "")»?", isPresented: Binding(
             get: { sync.invitation != nil },
-            set: { if !$0 { sync.invitation = nil } }
+            set: { if !$0 { sync.invitation = nil; sync.invitationDismissed() } }
         )) {
             Button("Sincronizza") { sync.respond(accept: true) }
             Button("Rifiuta", role: .cancel) { sync.respond(accept: false) }

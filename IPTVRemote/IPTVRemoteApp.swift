@@ -37,6 +37,7 @@ struct IPTVRemoteApp: App {
                 // <<< onda5-mini
                 // >>> onda5-system: widget "Ora in onda" (App Group) e pulsanti del Centro di Controllo.
                 .onAppear {
+                    LiveActivityManager.shared.endOrphans()     // onda5-fix: attività di un avvio precedente
                     WidgetSnapshotService.shared.start(app: app)
                     let state = app
                     TecnoLinkBridge.handler = { url in _ = DeepLinkRouter.handle(url, app: state) }

@@ -140,6 +140,11 @@ final class AutoSubtitleLoader: ObservableObject {
             let language = OpenSubtitlesSettings.language
             do {
                 let ctx = await request.resolve()
+                // onda5-fix: in automatico solo con un'identificazione affidabile (episodio con
+                // stagione e numero, film con id TMDB o anno). Episodi aperti da "Continua a
+                // guardare"/Download o dopo un riavvio hanno solo il titolo: lì resta "Cerca online…".
+                if key.hasPrefix("ep:") && !ctx.isEpisode { return }
+                if key.hasPrefix("movie:") && ctx.tmdbId == nil && ctx.year == nil { return }
                 let list = try await OpenSubtitlesService.search(ctx, language: language)
                 guard !Task.isCancelled, vlc.resumeKey == key else { return }
                 guard let best = list.first else { return }      // nessun risultato: in silenzio

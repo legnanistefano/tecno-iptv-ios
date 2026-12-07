@@ -43,18 +43,23 @@ struct MainTabView: View {
         // Le Impostazioni si aprono dall'ingranaggio in alto a sinistra.
         TabView(selection: $tab) {
             LiveTVView()
+                .miniPlayerInset(mini)     // onda5-mini
                 .tabItem { Label("Live TV", systemImage: "tv") }
                 .tag(MainTab.live)
             MoviesView()
+                .miniPlayerInset(mini)     // onda5-mini
                 .tabItem { Label("Film", systemImage: "film") }
                 .tag(MainTab.movies)
             SeriesView()
+                .miniPlayerInset(mini)     // onda5-mini
                 .tabItem { Label("Serie", systemImage: "rectangle.stack") }
                 .tag(MainTab.series)
             SearchView()
+                .miniPlayerInset(mini)     // onda5-mini
                 .tabItem { Label("Cerca", systemImage: "magnifyingglass") }
                 .tag(MainTab.search)
             DownloadsView()
+                .miniPlayerInset(mini)     // onda5-mini
                 .tabItem { Label("Download", systemImage: "arrow.down.circle") }
                 .tag(MainTab.downloads)
         }

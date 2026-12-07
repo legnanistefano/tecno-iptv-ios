@@ -375,8 +375,10 @@ enum BackupKeys {
         "sortLive", "sortVOD", "sortSeries",                      // @AppStorage delle liste
         "downloadsWiFiOnly",
         // >>> onda5-player
-        "audioNormalize", "subtitleLanguage", "subtitleAutoSearch"
+        "audioNormalize", "subtitleLanguage", "subtitleAutoSearch",
         // <<< onda5-player
+        "liveActivityEnabled",                                    // onda5-system (LiveActivityManager)
+        "playerPreviewOnHold"                                     // onda5-social (anteprima)
     ]
 
     /// Prefissi delle impostazioni, così anche le chiavi aggiunte in futuro finiscono nel backup.
@@ -422,6 +424,7 @@ enum BackupKeys {
         case "liveFormat", "vpnShortcutName", "parentalPIN", lastLiveChannel: return .string
         // >>> onda5-player
         case "audioNormalize", "subtitleAutoSearch": return .bool
+        case "liveActivityEnabled", "playerPreviewOnHold": return .bool   // onda5 (merge)
         case "subtitleLanguage": return .string
         // <<< onda5-player
         default: return .any

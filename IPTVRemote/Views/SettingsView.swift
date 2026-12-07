@@ -33,6 +33,10 @@ struct SettingsView: View {
 
                 VPNSettingsSection()
 
+                // >>> onda5-system: Live Activity / Dynamic Island e widget con i programmi.
+                SystemFeaturesSection()
+                // <<< onda5-system
+
                 Section {
                     Picker("Formato canali live", selection: Binding(
                         get: { app.preferredFormat },

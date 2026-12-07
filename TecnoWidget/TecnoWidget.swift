@@ -2,12 +2,19 @@ import SwiftUI
 import WidgetKit
 
 // Widget di Tecno: scorciatoie fisse che aprono l'app con un link tecno://
-// (nessun dato condiviso con l'app: niente App Group, che la firma con Impactor
-// potrebbe non supportare).
 //
 //   piccolo           -> Ultimo canale
 //   medio             -> Ultimo canale, Guida, Preferiti, Cerca
 //   schermo bloccato  -> Ultimo canale (rotondo e rettangolare)
+//
+// >>> onda5-system
+// Dati condivisi con l'app tramite App Group (Shared/AppGroup.swift: il nome reale,
+// "group.it.iptvremote.app.<TEAMID>" con Impactor, si legge dal profilo incorporato):
+//   - "Ora in onda" (TecnoOnAirWidget.swift): programmi dei preferiti da
+//     widget-snapshot.json; senza App Group mostra queste scorciatoie fisse.
+//   - Live Activity / Dynamic Island del canale in diretta (TecnoLiveActivity.swift, iOS 16.1+).
+//   - Pulsanti del Centro di Controllo "Ultimo canale" e "Guida TV" (TecnoControls.swift, iOS 18+).
+// <<< onda5-system
 
 // MARK: - link e colori
 
@@ -264,7 +271,48 @@ struct TecnoWidget: Widget {
 
 @main
 struct TecnoWidgetBundle: WidgetBundle {
+    // >>> onda5-system: widget in base alla versione di iOS (deployment target 16.0).
+    // Scelta in cima, fuori dal result builder (tipi opachi con disponibilità limitata,
+    // SE-0360): Live Activity da iOS 16.1, controlli del Centro di Controllo da iOS 18.
     var body: some Widget {
-        TecnoWidget()
+        if #available(iOS 16.1, *) {
+            return widgetsFrom16_1
+        } else {
+            return baseWidgets
+        }
     }
+
+    @WidgetBundleBuilder
+    private var baseWidgets: some Widget {
+        TecnoWidget()
+        TecnoOnAirWidget()
+    }
+
+    @available(iOS 16.1, *)
+    private var widgetsFrom16_1: some Widget {
+        if #available(iOS 18.0, *) {
+            return widgetsFrom18
+        } else {
+            return liveActivityWidgets
+        }
+    }
+
+    @available(iOS 16.1, *)
+    @WidgetBundleBuilder
+    private var liveActivityWidgets: some Widget {
+        TecnoWidget()
+        TecnoOnAirWidget()
+        TecnoLiveActivityWidget()
+    }
+
+    @available(iOS 18.0, *)
+    @WidgetBundleBuilder
+    private var widgetsFrom18: some Widget {
+        TecnoWidget()
+        TecnoOnAirWidget()
+        TecnoLiveActivityWidget()
+        UltimoCanaleControl()
+        GuidaTVControl()
+    }
+    // <<< onda5-system
 }

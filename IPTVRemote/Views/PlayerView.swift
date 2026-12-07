@@ -1282,6 +1282,13 @@ struct PlayerView: View {
             title: currentTitle, subtitle: subtitle, live: live,
             elapsed: vlc.currentSeconds, duration: vlc.durationSeconds,
             playing: vlc.playing, rate: vlc.rate, artworkURL: logo)
+        // >>> onda5-system: Live Activity / Dynamic Island (solo diretta; si aggiorna solo se cambia qualcosa).
+        LiveActivityManager.shared.playerUpdate(
+            live: live, channelName: currentTitle,
+            channelNumber: (live && index < channels.count) ? channels[index].number : nil,
+            program: nowOnAir, paused: vlc.livePaused, recording: recStart != nil,
+            behindLive: isTimeshifted ? behindLive() : 0, logoURL: logo)
+        // <<< onda5-system
     }
 
     // MARK: - timer di spegnimento

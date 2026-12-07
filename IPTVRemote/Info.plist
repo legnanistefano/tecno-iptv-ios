@@ -32,6 +32,9 @@
     <array>
         <string>audio</string>
     </array>
+    <!-- onda5-system: Live Activity / Dynamic Island del canale in riproduzione. -->
+    <key>NSSupportsLiveActivities</key>
+    <true/>
     <!-- tecno://vpn: il Comando Rapido "Attiva VPN" riporta qui dopo aver acceso la VPN. -->
     <key>CFBundleURLTypes</key>
     <array>

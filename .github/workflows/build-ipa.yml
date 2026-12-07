@@ -156,7 +156,7 @@ jobs:
           if [ ! -d "$APP_PATH" ]; then
             echo "App non trovata in $APP_PATH"; ls -R build/IPTVRemote.xcarchive/Products || true; exit 1
           fi
-          rm -rf build/Payload build/*.ipa build/no-watch build/senza-widget
+          rm -rf build/Payload build/*.ipa build/no-watch build/senza-widget build/Payload-nosign
           mkdir -p build/Payload
           cp -R "$APP_PATH" build/Payload/
           APP=build/Payload/IPTVRemote.app
@@ -191,6 +191,40 @@ jobs:
           du -sh "$APP"
           du -sh "$APP"/Frameworks/* 2>/dev/null || true
           du -sh "$WATCH" 2>/dev/null || true
+          # >>> onda5-system: firma ad-hoc con le entitlement (App Group) di app e widget.
+          # PlumeImpactor abilita le capability in base alle entitlement GIA' presenti nel
+          # binario e registra "group.it.iptvremote.app" come "group.it.iptvremote.app.<TEAMID>".
+          # Copia NON firmata per l'IPA di ripiego "senza widget" (deve restare senza entitlement).
+          rm -rf build/Payload-nosign
+          cp -R build/Payload build/Payload-nosign
+          # Firma dall'interno verso l'esterno (codesign rifiuta un bundle con codice
+          # annidato non firmato): framework, Watch app (senza entitlement), widget, app.
+          sign_frameworks() {
+            local b="$1" f
+            for f in "$b"/Frameworks/*.framework "$b"/Frameworks/*.dylib; do
+              [ -e "$f" ] || continue
+              codesign -f -s - "$f"
+            done
+          }
+          sign_frameworks "$APP"
+          sign_frameworks "$APPEX"
+          if [ -d "$WATCH" ]; then
+            sign_frameworks "$WATCH"
+            codesign -f -s - "$WATCH"
+          fi
+          codesign -f -s - --entitlements TecnoWidget/TecnoWidget.entitlements "$APPEX"
+          codesign -f -s - --entitlements IPTVRemote/IPTVRemote.entitlements "$APP"
+          echo "Entitlement dell'app:"
+          ENT_APP=$(codesign -d --entitlements :- "$APP" 2>/dev/null || true)
+          echo "$ENT_APP"
+          grep -q 'com.apple.security.application-groups' <<< "$ENT_APP" || { echo "ERRORE: l'app non ha com.apple.security.application-groups"; exit 1; }
+          grep -q 'group.it.iptvremote.app' <<< "$ENT_APP" || { echo "ERRORE: manca group.it.iptvremote.app nelle entitlement dell'app"; exit 1; }
+          echo "Entitlement del widget:"
+          ENT_EXT=$(codesign -d --entitlements :- "$APPEX" 2>/dev/null || true)
+          echo "$ENT_EXT"
+          grep -q 'com.apple.security.application-groups' <<< "$ENT_EXT" || { echo "ERRORE: il widget non ha com.apple.security.application-groups"; exit 1; }
+          /usr/libexec/PlistBuddy -c 'Print :NSSupportsLiveActivities' "$APP/Info.plist" || echo "ATTENZIONE: NSSupportsLiveActivities assente"
+          # <<< onda5-system
 
       - name: Crea le tre IPA (con Watch / solo widget / senza estensioni)
         run: |
@@ -207,9 +241,12 @@ jobs:
           (cd build/no-watch && zip -qr -9 ../Tecno-unsigned.ipa Payload)
 
           # 3) Ripiego per Impactor: senza widget E senza Watch.
+          # >>> onda5-system: dalla copia fatta PRIMA della firma ad-hoc (niente entitlement).
           rm -rf build/senza-widget && mkdir -p build/senza-widget
-          cp -R build/no-watch/Payload build/senza-widget/
+          cp -R build/Payload-nosign build/senza-widget/Payload
+          rm -rf build/senza-widget/Payload/*.app/Watch
           rm -rf build/senza-widget/Payload/*.app/PlugIns
+          # <<< onda5-system
           (cd build/senza-widget && zip -qr -9 ../Tecno-unsigned-senza-widget.ipa Payload)
 
           # Verifiche (elenco in variabile: con pipefail "unzip | grep -q" fallisce per SIGPIPE).
@@ -224,6 +261,11 @@ jobs:
           SW=$(unzip -l build/Tecno-unsigned-senza-widget.ipa)
           if grep -q '/PlugIns/' <<< "$SW"; then echo "ERRORE: l'IPA senza widget contiene ancora PlugIns/"; exit 1; fi
           if grep -q '/Watch/' <<< "$SW"; then echo "ERRORE: l'IPA senza widget contiene ancora Watch/"; exit 1; fi
+          # >>> onda5-system: l'IPA di ripiego non deve avere entitlement.
+          if codesign -d --entitlements :- build/senza-widget/Payload/IPTVRemote.app 2>/dev/null | grep -q 'application-groups'; then
+            echo "ERRORE: l'IPA senza widget ha le entitlement dell'App Group"; exit 1
+          fi
+          # <<< onda5-system
 
           ls -lh build/*.ipa
 

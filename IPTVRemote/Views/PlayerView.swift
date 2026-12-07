@@ -9,6 +9,8 @@ struct LiveLaunch: Identifiable {
     let url: URL
     let channels: [XtreamLiveStream]
     let index: Int
+    /// Lettore già avviato da riusare (multischermo → schermo intero).
+    var player: VLCController? = nil
 }
 
 /// Episodio in coda (serie): il player passa da solo al successivo a fine puntata.
@@ -47,7 +49,29 @@ struct PlayerView: View {
     @EnvironmentObject var app: AppState
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
-    @StateObject private var vlc = VLCController()
+    @StateObject private var vlc: VLCController
+    /// Lettore già avviato (multischermo → schermo intero): niente riapertura dello stesso flusso.
+    private let adoptedPlayer: VLCController?
+    /// Alla chiusura: true = il lettore resta acceso (lo riprende il multischermo).
+    private let onHandBack: ((VLCController) -> Bool)?
+
+    init(url: URL, title: String, live: Bool, resumeKey: String? = nil,
+         channels: [XtreamLiveStream] = [], channelIndex: Int = 0,
+         episodes: [EpisodeQueueItem] = [], episodeIndex: Int = 0,
+         adoptedPlayer: VLCController? = nil,
+         onHandBack: ((VLCController) -> Bool)? = nil) {
+        self.url = url
+        self.title = title
+        self.live = live
+        self.resumeKey = resumeKey
+        self.channels = channels
+        self.channelIndex = channelIndex
+        self.episodes = episodes
+        self.episodeIndex = episodeIndex
+        self.adoptedPlayer = adoptedPlayer
+        self.onHandBack = onHandBack
+        _vlc = StateObject(wrappedValue: adoptedPlayer ?? VLCController())
+    }
 
     @State private var showControls = true
     @State private var hideTask: Task<Void, Never>?
@@ -352,7 +376,8 @@ struct PlayerView: View {
             VStack(spacing: 12) {
                 ProgressView().tint(.white).scaleEffect(1.4)
                 if vlc.reconnecting {
-                    Text("Riconnessione…").font(.subheadline).foregroundStyle(.white.opacity(0.85))
+                    Text(vlc.retryCount > 1 ? "Riconnessione… (\(vlc.retryCount))" : "Riconnessione…")
+                        .font(.subheadline).foregroundStyle(.white.opacity(0.85))
                 }
             }
             .allowsHitTesting(false)
@@ -410,6 +435,7 @@ struct PlayerView: View {
             infoLine("Audio", i.audio ?? "—")
             infoLine("Bitrate", i.bitrate ?? "—")
             if i.lostPictures > 0 { infoLine("Persi", "\(i.lostPictures) fotogrammi") }
+            if let d = i.diag { infoLine("Rete", d) }
         }
         .font(.caption2.monospacedDigit())
         .foregroundStyle(.white)
@@ -1413,7 +1439,8 @@ struct PlayerView: View {
         // Controllo VPN prima di aprire un flusso di rete (i file locali non passano di qui).
         let vpn = VPNMonitor.shared
         vpn.refresh()
-        if vpn.needsGate(for: url) {
+        // Lettore adottato dal multischermo: il controllo VPN è già stato fatto lì.
+        if adoptedPlayer == nil, vpn.needsGate(for: url) {
             showControls = false
             vpnWarned = true
             vpnGate = true
@@ -1428,8 +1455,14 @@ struct PlayerView: View {
         guard !didBegin else { return }
         didBegin = true
         let start = (!live && currentResumeKey != nil) ? app.resumePosition(currentResumeKey!) : 0
-        vlc.configure(url: url, startSeconds: start, live: live)
-        vlc.play()
+        if let a = adoptedPlayer, a === vlc, a.canHandOver(url: url) {
+            vlc.prepareForFullScreen()            // stesso flusso del riquadro: continua
+        } else if adoptedPlayer != nil {
+            vlc.switchTo(url: url, live: live)    // lettore prestato non più utilizzabile: riapertura
+        } else {
+            vlc.configure(url: url, startSeconds: start, live: live)
+            vlc.play()
+        }
         if live, index < channels.count {
             UserDefaults.standard.set(channels[index].streamId, forKey: "lastLiveChannel")
         }
@@ -1460,8 +1493,12 @@ struct PlayerView: View {
         vlc.onEnded = nil
         vlc.onRecordingStopped = nil
         vlc.onTimeshiftLost = nil
-        vlc.stop()
-        vlc.restoreVolume()
+        if let back = onHandBack, back(vlc) {
+            vlc.restoreVolume()      // lo riprende il multischermo: niente stop, niente riapertura
+        } else {
+            vlc.stop()
+            vlc.restoreVolume()
+        }
         UIApplication.shared.isIdleTimerDisabled = false
         if landscape { OrientationLock.set(.portrait) }
         OrientationLock.unlock()

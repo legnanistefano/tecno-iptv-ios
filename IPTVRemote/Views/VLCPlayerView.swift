@@ -49,6 +49,7 @@ struct StreamInfo: Equatable {
     var audio: String?
     var bitrate: String?
     var lostPictures = 0
+    var diag: String?              // diretta: tentativi, ultimo stato di VLC e da quanto
 }
 
 /// Chiama la funzione una volta sola (callback di fine registrazione: arriva
@@ -121,11 +122,12 @@ final class VLCController: NSObject, ObservableObject {
     private var isLive = false
     private var userStopped = false       // true quando l'utente chiude il player
     private var isRestarting = false      // ignora il .stopped generato da noi
-    private var retryCount = 0
+    /// Tentativi di riconnessione della serie in corso (anche per "Riconnessione… (n)").
+    @Published private(set) var retryCount = 0
     private let maxRetries = 6
     /// Diretta: tentativi ravvicinati per ~1 minuto. Il server a volte tiene occupato
     /// per qualche secondo un canale appena chiuso (es. multischermo → schermo intero).
-    private let maxLiveRetries = 20
+    let maxLiveRetries = 20
     private var lastSeconds: Double = 0
     private var retryWork: DispatchWorkItem?
     private var retryScheduled = false    // un tentativo è già in coda: Error+Stopped contano una volta sola
@@ -141,6 +143,28 @@ final class VLCController: NSObject, ObservableObject {
     private var resumeWatch: DispatchWorkItem?
     private var fadeToken = 0             // dissolvenza del volume in corso (timer di spegnimento)
 
+    /// Superficie su cui VLC disegna: sempre la stessa per tutta la vita del lettore
+    /// (libVLC 3 legge `drawable` solo quando crea l'uscita video). Si sposta da un
+    /// contenitore all'altro (riquadro ↔ schermo intero), come fa VLC per iOS.
+    private lazy var surface: UIView = {
+        let v = UIView(frame: .zero)
+        v.backgroundColor = .black
+        v.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        v.isUserInteractionEnabled = false
+        return v
+    }()
+
+    // Sorveglianza della diretta: un tentativo che non avanza viene ritentato.
+    private var watchTimer: Timer?
+    private var attemptStartedAt = Date.distantPast
+    private var attemptProgressAt: Date?          // primo avanzamento del tentativo attuale
+    private var dropStartedAt: Date?              // inizio della serie di riconnessioni
+    private let liveOpenTimeout: TimeInterval = 15
+    private let liveStallTimeout: TimeInterval = 20
+    private let liveReconnectWindow: TimeInterval = 90
+    private var lastStateName = "—"
+    private var lastStateAt = Date()
+
     private static var savedSubtitleSize: SubtitleSize {
         SubtitleSize(rawValue: UserDefaults.standard.integer(forKey: "subtitleScale")) ?? .normal
     }
@@ -149,6 +173,8 @@ final class VLCController: NSObject, ObservableObject {
         super.init()
         player.delegate = self
     }
+
+    deinit { watchTimer?.invalidate() }
 
     /// Prepara la sessione audio (playback + schermo bloccato).
     static func activateAudioSession() {
@@ -166,6 +192,7 @@ final class VLCController: NSObject, ObservableObject {
         didResume = false
         userStopped = false
         retryCount = 0
+        dropStartedAt = nil
         retryScheduled = false
         failed = false
         reconnecting = false
@@ -174,6 +201,7 @@ final class VLCController: NSObject, ObservableObject {
         savedVideoTrack = nil
         resetTimeshift()
         player.media = makeMedia(url: url, live: live)
+        beginAttempt()
     }
 
     /// Cambio canale (zapping) o episodio: riusa lo stesso player, niente schermo nero lungo.
@@ -230,9 +258,17 @@ final class VLCController: NSObject, ObservableObject {
         return m
     }
 
-    func attach(_ view: UIView) {
-        player.drawable = view
-        videoView = view
+    /// Mette la superficie del lettore dentro `host` (la sposta se era altrove).
+    /// Il `drawable` di VLC resta sempre la stessa superficie: così il video segue
+    /// il lettore quando passa dal riquadro allo schermo intero e ritorno.
+    func attach(_ host: UIView) {
+        if surface.superview !== host {
+            surface.removeFromSuperview()
+            surface.frame = host.bounds
+            host.addSubview(surface)
+        }
+        if player.drawable == nil { player.drawable = surface }
+        videoView = host
     }
     /// Play/pausa: sulla diretta la pausa è una differita (riprende dallo stesso punto).
     func play() {
@@ -255,6 +291,7 @@ final class VLCController: NSObject, ObservableObject {
         retryScheduled = false
         reconnecting = false
         resumeWatch?.cancel(); resumeWatch = nil
+        stopWatchdog()
         if recording { interruptRecording() }
         player.stop()
     }
@@ -301,10 +338,19 @@ final class VLCController: NSObject, ObservableObject {
             }
         }
         guard !userStopped, !retryScheduled, let url = sourceURL else { return }
-        guard retryCount < (isLive ? maxLiveRetries : maxRetries) else {
+        if retryCount == 0 { dropStartedAt = Date() }
+        let windowOver = isLive && (dropStartedAt.map { Date().timeIntervalSince($0) > liveReconnectWindow } ?? false)
+        guard retryCount < (isLive ? maxLiveRetries : maxRetries), !windowOver else {
             reconnecting = false
             buffering = false
             failed = true
+            stopWatchdog()
+            // Un tentativo ancora appeso (apertura senza risposta) tiene la connessione: chiudilo.
+            let st = player.state
+            if player.media != nil, st != .stopped, st != .error, st != .ended {
+                isRestarting = true
+                player.stop()
+            }
             return
         }
         retryCount += 1
@@ -326,6 +372,7 @@ final class VLCController: NSObject, ObservableObject {
             self.savedVideoTrack = nil
             self.player.media = self.makeMedia(url: url, live: self.isLive)
             self.player.play()
+            self.beginAttempt()
         }
         retryWork?.cancel()
         retryWork = work
@@ -382,6 +429,7 @@ final class VLCController: NSObject, ObservableObject {
         }
         resumedAt = Date()
         player.play()
+        attemptStartedAt = Date(); attemptProgressAt = nil
         // Se entro 10 s il tempo non riparte, il server ha chiuso la connessione
         // durante la pausa senza che VLC se ne accorgesse.
         let work = DispatchWorkItem { [weak self] in
@@ -416,6 +464,63 @@ final class VLCController: NSObject, ObservableObject {
         droppedWhilePaused = false
         resumedAt = nil
         resumeWatch?.cancel(); resumeWatch = nil
+    }
+
+    // MARK: - sorveglianza della diretta (tentativo fermo in apertura o flusso bloccato)
+
+    /// Nuovo tentativo di apertura: da qui si misura il tempo senza avanzamento.
+    private func beginAttempt() {
+        attemptStartedAt = Date()
+        attemptProgressAt = nil
+        guard isLive else { stopWatchdog(); return }
+        guard watchTimer == nil else { return }
+        let t = Timer(timeInterval: 2, repeats: true) { [weak self] _ in self?.watchdogTick() }
+        RunLoop.main.add(t, forMode: .common)
+        watchTimer = t
+    }
+
+    private func stopWatchdog() {
+        watchTimer?.invalidate()
+        watchTimer = nil
+    }
+
+    /// libVLC 3 non ha timeout di lettura: un server che accetta la connessione e poi
+    /// tace lascia l'input in "apertura" per sempre, senza Error/Stopped (restava su
+    /// "Riconnessione…" all'infinito). Qui un tentativo fermo conta come una caduta.
+    private func watchdogTick() {
+        guard isLive, !userStopped, !livePaused, !failed, !retryScheduled,
+              resumeWatch == nil, player.media != nil, player.state != .paused else { return }
+        let now = Date()
+        if let p = attemptProgressAt {
+            guard now.timeIntervalSince(max(lastProgressAt, p)) > liveStallTimeout else { return }
+        } else {
+            guard now.timeIntervalSince(attemptStartedAt) > liveOpenTimeout else { return }
+        }
+        handlePossibleDrop()      // conta come tentativo: stop (interrompe l'input appeso) + riapertura
+    }
+
+    // MARK: - passaggio multischermo ↔ schermo intero
+
+    /// Lettore avviato e non fermato.
+    var isRunning: Bool { sourceURL != nil && !userStopped }
+
+    /// Il lettore può passare a un'altra vista senza riaprire il flusso: diretta sana
+    /// sullo stesso indirizzo, non in pausa/differita, non in registrazione.
+    func canHandOver(url: URL?) -> Bool {
+        guard let url, isLive, !userStopped, !failed, !livePaused, behindLive == 0, !recording else { return false }
+        return sourceURL == url
+    }
+
+    /// Lettore del riquadro adottato dallo schermo intero: audio acceso, volume
+    /// normale, formato video salvato.
+    func prepareForFullScreen() {
+        setMultiViewMuted(false)
+        restoreVolume()
+        if player.isPlaying, player.currentAudioTrackIndex < 0, let i = firstAudioTrackIndex {
+            setAudioTrack(i)
+        }
+        applyVideoFit(VideoFit(rawValue: UserDefaults.standard.integer(forKey: "videoFit")) ?? .fit)
+        refreshTracks()
     }
 
     // MARK: - dissolvenza (timer di spegnimento)
@@ -675,6 +780,10 @@ final class VLCController: NSObject, ObservableObject {
             }
             info.lostPictures = Int(st.lostPictures)
         }
+        if isLive {
+            let s = Int(Date().timeIntervalSince(lastStateAt))
+            info.diag = "tentativo \(retryCount)/\(maxLiveRetries) · \(lastStateName) da \(s) s"
+        }
         return info
     }
 
@@ -738,8 +847,22 @@ extension VLCController: VLCMediaPlayerDelegate {
         // Lo stato va letto ADESSO: VLC manda gli eventi a raffica (Playing+Buffering,
         // Error+Stopped) e nel blocco differito si vedrebbe solo l'ultimo.
         let state = player.state
+        let name: String = {
+            switch state {
+            case .opening: return "apertura"
+            case .buffering: return "buffering"
+            case .playing: return "in riproduzione"
+            case .error: return "errore"
+            case .stopped: return "fermo"
+            case .ended: return "fine flusso"
+            case .paused: return "pausa"
+            default: return "stato \(state.rawValue)"
+            }
+        }()
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
+            self.lastStateName = name
+            self.lastStateAt = Date()
             self.playing = self.player.isPlaying
             switch state {
             case .opening, .buffering:
@@ -774,10 +897,9 @@ extension VLCController: VLCMediaPlayerDelegate {
             case .playing:
                 self.buffering = false
                 self.failed = false
-                // Diretta: ripartita = tutto ok. Film: azzera i tentativi solo quando
-                // riprende davvero ad avanzare (vedi mediaPlayerTimeChanged), altrimenti un
-                // file che finisce prima della durata dichiarata si riaprirebbe all'infinito.
-                if self.isLive { self.retryCount = 0 }
+                // I tentativi si azzerano solo quando il flusso avanza davvero (vedi
+                // mediaPlayerTimeChanged): un flusso che parte e cade subito (o un file che
+                // finisce prima della durata dichiarata) non deve riaprirsi all'infinito.
                 self.reconnecting = false
                 self.endedFired = false
                 self.seekable = self.player.isSeekable
@@ -810,9 +932,14 @@ extension VLCController: VLCMediaPlayerDelegate {
             self.remaining = self.player.remainingTime?.stringValue ?? ""
             self.seekable = self.player.isSeekable
             self.lastSeconds = self.currentSeconds
-            self.lastProgressAt = Date()
-            if !self.isLive, self.retryCount > 0, self.currentSeconds > Double(self.startMs) / 1000 + 30 {
-                self.retryCount = 0
+            let now = Date()
+            self.lastProgressAt = now
+            if self.attemptProgressAt == nil { self.attemptProgressAt = now }
+            if self.retryCount > 0 {
+                // Diretta: tentativi azzerati dopo 15 s di avanzamento vero. Film: come prima.
+                let liveOK = self.isLive && now.timeIntervalSince(self.attemptProgressAt ?? now) >= 15
+                let vodOK = !self.isLive && self.currentSeconds > Double(self.startMs) / 1000 + 30
+                if liveOK || vodOK { self.retryCount = 0; self.dropStartedAt = nil }
             }
             self.onTick?(self.currentSeconds, self.durationSeconds)
         }
@@ -835,11 +962,19 @@ extension VLCController: VLCMediaPlayerDelegate {
     }
 }
 
-/// Superficie UIKit su cui VLC disegna il video.
+/// Contenitore UIKit: ospita la superficie (persistente) del lettore a tutta dimensione.
+final class VLCHostView: UIView {
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        subviews.forEach { $0.frame = bounds }
+    }
+}
+
+/// Vista SwiftUI in cui compare il video del lettore.
 struct VLCVideoSurface: UIViewRepresentable {
     let controller: VLCController
     func makeUIView(context: Context) -> UIView {
-        let v = UIView()
+        let v = VLCHostView()
         v.backgroundColor = .black
         controller.attach(v)
         return v

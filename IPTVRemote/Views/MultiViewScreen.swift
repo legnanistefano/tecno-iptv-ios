@@ -103,7 +103,9 @@ struct MultiViewScreen: View {
         }
         .fullScreenCover(item: $fullScreen, onDismiss: returnFromFullScreen) { l in
             PlayerView(url: l.url, title: l.channels[l.index].name, live: true,
-                       channels: l.channels, channelIndex: l.index)
+                       channels: l.channels, channelIndex: l.index,
+                       adoptedPlayer: l.player,
+                       onHandBack: l.player == nil ? nil : { c in model.acceptsReturn(of: c) })
                 .environmentObject(app)
         }
     }
@@ -307,6 +309,7 @@ struct MultiViewScreen: View {
         hideTask?.cancel()
         fullOpenTask?.cancel(); fullOpenTask = nil
         model.stopAll()
+        model.releaseLentPlayer()
         UIApplication.shared.isIdleTimerDisabled = false
         if !wasLandscape { OrientationLock.set(.portrait) }
         OrientationLock.unlock()
@@ -335,6 +338,11 @@ struct MultiViewScreen: View {
         let list = channels.contains { $0.streamId == id } ? channels : [tile.channel]
         let index = list.firstIndex { $0.streamId == id } ?? 0
         model.select(tile)
+        // Il riquadro passa il SUO lettore allo schermo intero: lo stesso flusso continua,
+        // senza chiusura e riapertura. Molti server rifiutano per un po' lo stesso canale
+        // appena chiuso dallo stesso account (restava su "Riconnessione…", mentre un altro
+        // canale partiva subito).
+        let lent = model.lendPlayer(from: tile)
         // Un flusso alla volta: molti fornitori limitano le connessioni contemporanee.
         model.stopAll()
         app.noteRecentChannel(id)
@@ -343,11 +351,12 @@ struct MultiViewScreen: View {
         fullTileID = tile.id
         fullOpen = true
         hideTask?.cancel()
-        // Lo stop di VLC è asincrono: se lo schermo intero chiede subito lo stesso
-        // canale, il server vede ancora aperta la connessione del riquadro e rifiuta
-        // la nuova (restava su "riconnessione"; un altro canale invece partiva subito).
-        // Lascia chiudere i flussi dei riquadri prima di riaprire quel canale.
-        let launch = LiveLaunch(url: url, channels: list, index: index)
+        let launch = LiveLaunch(url: url, channels: list, index: index, player: lent)
+        if lent != nil {
+            fullScreen = launch
+            return
+        }
+        // Riquadro non in riproduzione: apertura normale dopo la chiusura dei flussi.
         fullOpenTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 1_000_000_000)
             fullOpenTask = nil
@@ -377,6 +386,8 @@ struct MultiViewScreen: View {
             model.setChannel(ch, for: tile)      // lettori fermi: parte con startAll qui sotto
             model.select(tile)
         }
+        // Il riquadro riprende il lettore dello schermo intero (se è ancora sul suo canale).
+        model.takeBackLentPlayer()
         fullTileID = nil
         model.startAll()
         revealControls()

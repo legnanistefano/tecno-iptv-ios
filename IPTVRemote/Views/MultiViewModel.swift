@@ -54,6 +54,9 @@ final class MultiViewModel: ObservableObject {
     private weak var app: AppState?
     /// Canali da usare, in ordine, per riempire i riquadri nuovi.
     private var candidates: [XtreamLiveStream] = []
+    /// Lettore del riquadro passato allo schermo intero (stesso flusso, nessuna riapertura).
+    private(set) var lentPlayer: VLCController?
+    private var lentTileID: UUID?
 
     var selectedTile: MultiViewTile? { tiles.first { $0.id == selectedID } }
 
@@ -90,7 +93,8 @@ final class MultiViewModel: ObservableObject {
         if let i = ordered.firstIndex(where: { $0.id == selectedID }) {
             ordered.insert(ordered.remove(at: i), at: 0)
         }
-        for (i, t) in ordered.enumerated() { start(t, delaySteps: i) }
+        // Un riquadro col lettore ancora acceso (ripreso dallo schermo intero) non si riapre.
+        for (i, t) in ordered.filter({ !$0.vlc.isRunning }).enumerated() { start(t, delaySteps: i) }
     }
 
     /// Ferma tutti i lettori (chiusura, schermo intero su un canale).
@@ -128,18 +132,7 @@ final class MultiViewModel: ObservableObject {
         }
         t.noURL = false
 
-        // A ogni (ri)partenza del flusso: formato "Adatta" e audio solo se selezionato.
-        t.playingSub = ctl.$playing
-            .removeDuplicates()
-            .filter { $0 }
-            .sink { [weak self, weak t, weak ctl] _ in
-                // Dopo il blocco di VLCController che ha pubblicato `playing`
-                // (che applica il formato video salvato per il player normale).
-                Task { @MainActor in
-                    guard let self, let t, let ctl, t.vlc === ctl else { return }
-                    self.didStartPlaying(t)
-                }
-            }
+        observePlaying(t, ctl)
 
         let layout = self.layout
         t.startTask = Task { @MainActor [weak self, weak t] in
@@ -158,6 +151,71 @@ final class MultiViewModel: ObservableObject {
             // Muto subito: l'audio dei riquadri non selezionati non deve mai sentirsi.
             ctl.setMultiViewMuted(t.id != self.selectedID)
         }
+    }
+
+    /// A ogni (ri)partenza del flusso: formato "Adatta" e audio solo se selezionato.
+    private func observePlaying(_ t: MultiViewTile, _ ctl: VLCController) {
+        t.playingSub = ctl.$playing
+            .removeDuplicates()
+            .filter { $0 }
+            .sink { [weak self, weak t, weak ctl] _ in
+                // Dopo il blocco di VLCController che ha pubblicato `playing`
+                // (che applica il formato video salvato per il player normale).
+                Task { @MainActor in
+                    guard let self, let t, let ctl, t.vlc === ctl else { return }
+                    self.didStartPlaying(t)
+                }
+            }
+    }
+
+    // MARK: schermo intero: il lettore del riquadro passa al player e poi torna
+
+    /// Consegna il lettore del riquadro allo schermo intero, che continua lo STESSO flusso
+    /// senza chiuderlo e riaprirlo (molti server rifiutano per un po' lo stesso canale
+    /// appena chiuso: restava su "Riconnessione…"). nil = riquadro non in riproduzione
+    /// sana: si usa l'apertura normale. Il riquadro resta con un lettore vuoto.
+    func lendPlayer(from t: MultiViewTile) -> VLCController? {
+        let ctl = t.vlc
+        guard ctl.canHandOver(url: streamURL(for: t.channel)) else { return nil }
+        t.startTask?.cancel(); t.startTask = nil
+        t.audioTask?.cancel(); t.audioTask = nil
+        t.playingSub = nil
+        t.audioTrack = nil
+        t.vlc = VLCController()
+        lentPlayer = ctl
+        lentTileID = t.id
+        return ctl
+    }
+
+    /// Chiusura dello schermo intero: true = non fermare il lettore, lo riprende il multischermo.
+    func acceptsReturn(of c: VLCController) -> Bool {
+        c === lentPlayer || tiles.contains { $0.vlc === c }
+    }
+
+    /// Ritorno dallo schermo intero (prima di startAll): il riquadro riprende il lettore
+    /// se mostra ancora quel canale e la diretta è sana; altrimenti lo si ferma.
+    func takeBackLentPlayer() {
+        guard let ctl = lentPlayer else { return }
+        let id = lentTileID
+        lentPlayer = nil
+        lentTileID = nil
+        guard let id, let t = tiles.first(where: { $0.id == id }),
+              ctl.canHandOver(url: streamURL(for: t.channel)) else {
+            ctl.stop()
+            return
+        }
+        t.vlc.stop()                 // lettore vuoto messo durante lo schermo intero
+        t.vlc = ctl                  // nuova VLCVideoSurface: la superficie torna nel riquadro
+        t.noURL = false
+        observePlaying(t, ctl)
+        didStartPlaying(t)           // "Adatta" e audio solo se selezionato
+    }
+
+    /// Chiusura del multischermo: ferma anche il lettore prestato.
+    func releaseLentPlayer() {
+        lentPlayer?.stop()
+        lentPlayer = nil
+        lentTileID = nil
     }
 
     private func stopTile(_ t: MultiViewTile) {

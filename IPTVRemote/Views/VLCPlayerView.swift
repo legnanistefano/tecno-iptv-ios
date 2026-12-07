@@ -354,6 +354,13 @@ final class VLCController: NSObject, ObservableObject {
             return
         }
         retryCount += 1
+        // Tentativo ancora appeso (sorveglianza): chiudilo SUBITO, così durante l'attesa
+        // prima del nuovo tentativo il server vede la connessione già libera.
+        let st = player.state
+        if player.media != nil, st != .stopped, st != .error, st != .ended {
+            isRestarting = true
+            player.stop()
+        }
         reconnecting = true
         buffering = true
         failed = false
@@ -512,7 +519,9 @@ final class VLCController: NSObject, ObservableObject {
     }
 
     /// Lettore del riquadro adottato dallo schermo intero: audio acceso, volume
-    /// normale, formato video salvato.
+    /// normale, formato video salvato. Limite noto: le opzioni "leggere" del riquadro
+    /// (niente sottotitoli/televideo, HLS a risoluzione ridotta) restano finché non si
+    /// cambia canale; riaprire lo stesso flusso è proprio ciò che il server rifiuta.
     func prepareForFullScreen() {
         setMultiViewMuted(false)
         restoreVolume()
@@ -521,6 +530,11 @@ final class VLCController: NSObject, ObservableObject {
         }
         applyVideoFit(VideoFit(rawValue: UserDefaults.standard.integer(forKey: "videoFit")) ?? .fit)
         refreshTracks()
+        // "Riempi" ritaglia in base alla vista: ricalcolalo quando lo schermo intero è disposto.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            guard let self, self.fit == .fill, !self.userStopped else { return }
+            self.applyVideoFit(.fill)
+        }
     }
 
     // MARK: - dissolvenza (timer di spegnimento)

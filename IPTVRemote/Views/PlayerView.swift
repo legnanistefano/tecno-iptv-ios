@@ -1378,6 +1378,9 @@ struct PlayerView: View {
     }
 
     private func finishSleep() {
+        // Player già chiuso durante la dissolvenza (teardown stacca onEnded): il lettore
+        // può essere tornato al multischermo, non va fermato.
+        guard vlc.onEnded != nil else { sleepFading = false; return }
         // Salva il punto raggiunto prima di fermare (dopo lo stop VLC non lo sa più).
         if !live, didBegin, !inSystemPlayer, let k = currentResumeKey, !currentEnded {
             let s = vlc.currentSeconds
@@ -1440,7 +1443,8 @@ struct PlayerView: View {
         let vpn = VPNMonitor.shared
         vpn.refresh()
         // Lettore adottato dal multischermo: il controllo VPN è già stato fatto lì.
-        if adoptedPlayer == nil, vpn.needsGate(for: url) {
+        let adoptedOK = adoptedPlayer.map { $0 === vlc && $0.canHandOver(url: url) } ?? false
+        if !adoptedOK, vpn.needsGate(for: url) {
             showControls = false
             vpnWarned = true
             vpnGate = true

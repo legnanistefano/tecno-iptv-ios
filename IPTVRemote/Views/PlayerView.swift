@@ -153,6 +153,11 @@ struct PlayerView: View {
     @State private var showKeypad = false
     @StateObject private var autoSubs = AutoSubtitleLoader()
     // <<< onda5-player
+    /// Chiave di questo player in ScreenWake (blocco automatico dello schermo).
+    @State private var screenWakeKey = "player-" + UUID().uuidString
+    /// Player chiuso (teardown fatto): il lettore può continuare nel mini o nel multischermo,
+    /// ma questa vista non deve più tenere acceso lo schermo.
+    @State private var screenWakeReleased = false
 
     private struct AirPlayLaunch: Equatable { let url: URL; let start: Double }
 
@@ -173,6 +178,16 @@ struct PlayerView: View {
     }
     /// AirPlay o Picture in Picture aperti (VLC fermo).
     private var inSystemPlayer: Bool { airPlay != nil || pipLaunch != nil }
+    /// Schermo sempre acceso solo mentre VLC va qui sull'iPhone (o sta aprendo/riconnettendo
+    /// il flusso). In pausa (anche la pausa della diretta), a lettore fermo o in errore, e con
+    /// il video passato ad AirPlay/PiP (lo gestisce il lettore di sistema) o al Chromecast,
+    /// iOS può bloccare lo schermo come al solito.
+    private var keepsScreenOn: Bool {
+        guard didBegin, !screenWakeReleased, !vpnGate, !inSystemPlayer, !castTookOver else { return false }
+        if vlc.playing { return true }
+        let loading = vlc.buffering || vlc.reconnecting
+        return loading && !vlc.livePaused && !vlc.failed && vlc.player.state != .paused
+    }
     /// Il canale attuale ha l'archivio (catchup Xtream).
     private var canCatchup: Bool {
         guard live, !app.isM3U, app.client != nil, index < channels.count else { return false }
@@ -297,6 +312,8 @@ struct PlayerView: View {
         .onReceive(app.$pendingTab) { t in if t != nil { dismiss() } }
         .onReceive(app.$pendingSearch) { q in if q != nil { dismiss() } }
         .onChange(of: vlc.playing) { _ in updateNowPlaying() }
+        // Schermo acceso solo mentre si guarda (vedi keepsScreenOn).
+        .onChange(of: keepsScreenOn) { on in ScreenWake.keepAwake(on, by: screenWakeKey) }
         // >>> onda5-player: sottotitoli automatici all'avvio di film/episodi
         .onChange(of: vlc.playing) { p in
             guard p, !live, didBegin, !inSystemPlayer else { return }
@@ -1505,7 +1522,7 @@ struct PlayerView: View {
         epIndex = episodes.isEmpty ? 0 : min(max(episodeIndex, 0), episodes.count - 1)
         currentTitle = title
         setResumeKey(resumeKey)
-        UIApplication.shared.isIdleTimerDisabled = true      // lo schermo non si spegne durante la visione
+        // Lo schermo resta acceso solo mentre VLC va (keepsScreenOn → ScreenWake).
         VLCController.activateAudioSession()
         let a = app, lv = live, ctl = vlc
         // La chiave si legge dal controller a ogni avanzamento: cambia con l'episodio successivo.
@@ -1600,7 +1617,8 @@ struct PlayerView: View {
             vlc.restoreVolume()
             LiveActivityManager.shared.end()     // onda5-system (merge): "Riduci" non riuscito → via l'attività
         }
-        UIApplication.shared.isIdleTimerDisabled = false
+        screenWakeReleased = true
+        ScreenWake.keepAwake(false, by: screenWakeKey)
         if landscape { OrientationLock.set(.portrait) }
         OrientationLock.unlock()
     }

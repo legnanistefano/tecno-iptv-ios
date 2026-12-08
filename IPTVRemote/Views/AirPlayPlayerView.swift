@@ -68,11 +68,12 @@ struct AirPlayPlayerView: View {
             Text(model.errorText ?? "")
         }
         .onAppear {
-            UIApplication.shared.isIdleTimerDisabled = true
+            // Schermo acceso solo se il video si vede sull'iPhone (vedi AirPlayPlaybackModel):
+            // con il video su TV/auto l'iPhone può bloccarsi e la trasmissione continua.
             model.play(url, startSeconds: startSeconds)
         }
         .onDisappear {
-            // Il blocco schermo lo gestisce PlayerView (teardown): qui VLC sta già ripartendo.
+            // stop() lascia lo schermo libero: lo riprende PlayerView quando VLC riparte.
             model.stop()
         }
     }
@@ -144,14 +145,40 @@ final class AirPlayPlaybackModel: ObservableObject {
     var onUpdate: (() -> Void)?
     private var observations: [NSKeyValueObservation] = []
     private var timeObserver: Any?
+    /// Chiave di questo lettore in ScreenWake (blocco automatico dello schermo).
+    private let wakeHolder = "system-player-" + UUID().uuidString
 
     init() {
+        // Con TV/auto collegate il video va lì e continua anche a iPhone bloccato
+        // (modalità di background "audio" in Info.plist, sessione .playback).
         player.allowsExternalPlayback = true
         player.usesExternalPlaybackWhileExternalScreenIsActive = true
         observations.append(player.observe(\.isExternalPlaybackActive, options: [.initial, .new]) { [weak self] p, _ in
             let active = p.isExternalPlaybackActive
-            Task { @MainActor in self?.onExternalScreen = active }
+            Task { @MainActor in
+                self?.onExternalScreen = active
+                self?.updateScreenWake()
+            }
         })
+        observations.append(player.observe(\.timeControlStatus, options: [.initial, .new]) { [weak self] _, _ in
+            Task { @MainActor in self?.updateScreenWake() }
+        })
+    }
+
+    /// Schermo dell'iPhone sempre acceso solo se il video si vede QUI e sta andando
+    /// (o si sta caricando). Con il video su TV/auto via AirPlay, in pausa o a lettore
+    /// fermo, iOS può bloccare lo schermo come al solito.
+    private func updateScreenWake() {
+        let playingHere = player.currentItem != nil
+            && !player.isExternalPlaybackActive
+            && player.timeControlStatus != .paused
+        ScreenWake.keepAwake(playingHere, by: wakeHolder)
+    }
+
+    deinit {
+        // Rete di sicurezza: un lettore sparito senza stop() non tiene acceso lo schermo.
+        let holder = wakeHolder
+        Task { @MainActor in ScreenWake.keepAwake(false, by: holder) }
     }
 
     var currentSeconds: Double {
@@ -186,6 +213,7 @@ final class AirPlayPlaybackModel: ObservableObject {
         if let t = timeObserver { player.removeTimeObserver(t); timeObserver = nil }
         onUpdate = nil
         if AirPlayPlaybackModel.active === self { AirPlayPlaybackModel.active = nil }
+        ScreenWake.keepAwake(false, by: wakeHolder)
     }
 
     /// Pubblica avanzamento, durata e play/pausa (modalità Picture in Picture).
@@ -312,7 +340,7 @@ struct PiPPlayerView: View {
             Text(model.errorText ?? "")
         }
         .onAppear {
-            UIApplication.shared.isIdleTimerDisabled = true
+            // Schermo acceso solo mentre il video va sull'iPhone (vedi AirPlayPlaybackModel).
             model.play(url, startSeconds: startSeconds)
             model.trackTime()
             registerNowPlaying()

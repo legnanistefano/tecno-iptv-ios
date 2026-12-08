@@ -37,6 +37,8 @@ struct MultiViewScreen: View {
     @State private var fullOpenTask: Task<Void, Never>?
     /// L'interfaccia era già orizzontale all'apertura: alla chiusura non forzare il verticale.
     @State private var wasLandscape = false
+    /// Chiave del multischermo in ScreenWake (blocco automatico dello schermo).
+    @State private var screenWakeKey = "multiview-" + UUID().uuidString
 
     var body: some View {
         GeometryReader { outer in
@@ -273,7 +275,7 @@ struct MultiViewScreen: View {
         MiniPlayerCenter.shared.stop()      // onda5-mini: un flusso alla volta, il mini-lettore si ferma
         wasLandscape = Self.interfaceIsLandscape
         OrientationLock.set(.landscape)
-        UIApplication.shared.isIdleTimerDisabled = true      // lo schermo non si spegne
+        ScreenWake.keepAwake(true, by: screenWakeKey)      // lo schermo non si spegne
         model.setup(app: app,
                     layout: MultiViewLayout(rawValue: savedLayout) ?? .quad,
                     candidates: initialCandidates())
@@ -312,7 +314,7 @@ struct MultiViewScreen: View {
         fullOpenTask?.cancel(); fullOpenTask = nil
         model.stopAll()
         model.releaseLentPlayer()
-        UIApplication.shared.isIdleTimerDisabled = false
+        ScreenWake.keepAwake(false, by: screenWakeKey)
         if !wasLandscape { OrientationLock.set(.portrait) }
         OrientationLock.unlock()
     }
@@ -352,6 +354,8 @@ struct MultiViewScreen: View {
         UserDefaults.standard.set(id, forKey: "lastLiveChannel")
         fullTileID = tile.id
         fullOpen = true
+        // Lo schermo intero decide da sé (acceso solo mentre il video va sull'iPhone).
+        ScreenWake.keepAwake(false, by: screenWakeKey)
         hideTask?.cancel()
         let launch = LiveLaunch(url: url, channels: list, index: index, player: lent)
         if lent != nil {
@@ -371,7 +375,7 @@ struct MultiViewScreen: View {
         fullOpen = false
         guard !closing, !tornDown else { return }
         // Il player ha riacceso lo standby e sbloccato la rotazione: ripristina.
-        UIApplication.shared.isIdleTimerDisabled = true
+        ScreenWake.keepAwake(true, by: screenWakeKey)
         OrientationLock.set(.landscape)
         Task {
             // OrientationLock.unlock() del player agisce dopo 0,6 s: ribadisci l'orizzontale.

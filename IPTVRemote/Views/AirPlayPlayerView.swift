@@ -43,9 +43,24 @@ struct AirPlayPlayerView: View {
                     .background(.ultraThinMaterial, in: Circle())
             }
             .padding(.horizontal, 12)
-            .padding(.top, 6)
+            // Sotto i pulsanti del lettore di sistema (PiP, volume) in alto a sinistra:
+            // altrimenti si sovrappongono.
+            .padding(.top, 64)
 
-            if model.onExternalScreen {
+            if let w = model.waitingText {
+                VStack(spacing: 10) {
+                    ProgressView().tint(.white)
+                    Text(w).font(.footnote).multilineTextAlignment(.center)
+                    Text("L'abbonamento ammette una sola connessione: il server la libera dopo qualche secondo.")
+                        .font(.caption2).multilineTextAlignment(.center).foregroundStyle(.white.opacity(0.7))
+                }
+                .foregroundStyle(.white)
+                .padding(16)
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
+                .padding(.horizontal, 32)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .allowsHitTesting(false)
+            } else if model.onExternalScreen {
                 VStack(spacing: 10) {
                     Image(systemName: "airplayvideo").font(.system(size: 52))
                     Text("Video sullo schermo esterno").font(.headline)
@@ -190,12 +205,37 @@ final class AirPlayPlaybackModel: ObservableObject {
         let session = AVAudioSession.sharedInstance()
         try? session.setCategory(.playback, mode: .moviePlayback, policy: .longFormVideo)
         try? session.setActive(true)
+        retryTask?.cancel(); retryTask = nil
+        firstAttemptAt = Date()
+        attempt = 0
+        load(url, startSeconds: startSeconds)
+        AirPlayPlaybackModel.active = self
+    }
+
+    /// Molti abbonamenti ammettono UNA sola connessione, e il server la considera
+    /// occupata ancora per 10–40 s dopo che VLC ha chiuso il flusso: nel frattempo
+    /// risponde 403 ("Non hai privilegi di accesso"). Invece di mostrare subito
+    /// l'errore si riprova da soli finché il server non libera la connessione.
+    private let retryWindow: TimeInterval = 90
+    private let retryDelay: TimeInterval = 4
+    private var firstAttemptAt = Date()
+    private var attempt = 0
+    private var retryTask: Task<Void, Never>?
+    /// Testo mostrato mentre si aspetta che il server liberi la connessione.
+    @Published var waitingText: String?
+
+    private func load(_ url: URL, startSeconds: Double) {
+        attempt += 1
         let item = AVPlayerItem(url: url)
         observations.append(item.observe(\.status, options: [.new]) { [weak self] it, _ in
-            guard it.status == .failed else { return }
+            let failed = it.status == .failed
+            let ready = it.status == .readyToPlay
             let msg = it.error?.localizedDescription ?? ""
             Task { @MainActor in
-                self?.errorText = "Questo flusso non è compatibile con il lettore di sistema (AirPlay e Picture in Picture: serve HLS o MP4). Usa il lettore normale sull'iPhone.\n\(msg)"
+                guard let self, self.player.currentItem === it else { return }
+                if ready { self.waitingText = nil; return }
+                guard failed else { return }
+                self.handleFailure(url, startSeconds: startSeconds, message: msg)
             }
         })
         player.replaceCurrentItem(with: item)
@@ -204,10 +244,28 @@ final class AirPlayPlaybackModel: ObservableObject {
         }
         player.volume = 1
         player.play()
-        AirPlayPlaybackModel.active = self
+    }
+
+    private func handleFailure(_ url: URL, startSeconds: Double, message: String) {
+        // File locali: inutile riprovare.
+        let canRetry = !url.isFileURL && Date().timeIntervalSince(firstAttemptAt) < retryWindow
+        guard canRetry else {
+            waitingText = nil
+            errorText = "Questo flusso non è compatibile con il lettore di sistema (AirPlay e Picture in Picture: serve HLS o MP4), oppure il server non ha liberato la connessione. Usa il lettore normale sull'iPhone.\n\(message)"
+            return
+        }
+        waitingText = "Attendo che il server liberi la connessione… (tentativo \(attempt + 1))"
+        retryTask?.cancel()
+        retryTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64((self?.retryDelay ?? 4) * 1_000_000_000))
+            guard let self, !Task.isCancelled, AirPlayPlaybackModel.active === self else { return }
+            self.load(url, startSeconds: startSeconds)
+        }
     }
 
     func stop() {
+        retryTask?.cancel(); retryTask = nil
+        waitingText = nil
         player.pause()
         player.replaceCurrentItem(with: nil)
         if let t = timeObserver { player.removeTimeObserver(t); timeObserver = nil }
@@ -312,7 +370,7 @@ struct PiPPlayerView: View {
                 controls.transition(.opacity)
             }
 
-            if let m = pip.message {
+            if let m = model.waitingText ?? pip.message {
                 VStack {
                     Text(m)
                         .font(.subheadline.weight(.semibold))

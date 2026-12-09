@@ -42,8 +42,19 @@ enum AppGroup {
         var candidates: [String] = []
         // 1) quello di Impactor: "group.it.iptvremote.app.<TEAMID>" (non il gruppo
         //    di default dell'estensione, "group.it.iptvremote.app.widget.<TEAMID>").
+        //    Impactor può anche rinominare il bundle (it.iptvremote.app.<TEAMID>): allora i
+        //    gruppi di default diventano "group.it.iptvremote.app.<TEAMID>.<TEAMID>" (app) e
+        //    "group.it.iptvremote.app.<TEAMID>.widget.<TEAMID>" (widget). Quello condiviso è
+        //    sempre il più corto (dichiarato + un solo suffisso): si sceglie quello, così app
+        //    e widget usano lo stesso.
         let prefix = declaredName + "."
-        if let g = groups.first(where: { $0.hasPrefix(prefix) && !$0.hasPrefix(declaredName + ".widget") }) {
+        let shared = groups
+            .filter { $0.hasPrefix(prefix) && !$0.hasPrefix(declaredName + ".widget") }
+            .filter { !$0.dropFirst(prefix.count).contains(".") }
+            .sorted { $0.count < $1.count }
+        if let g = shared.first { candidates.append(g) }
+        if let g = groups.filter({ $0.hasPrefix(prefix) && !$0.contains(".widget") })
+            .sorted(by: { $0.count < $1.count }).first, !candidates.contains(g) {
             candidates.append(g)
         }
         // 2) il nome dichiarato (firma con Xcode / account con il gruppo registrato così).

@@ -155,6 +155,7 @@ final class AppState: ObservableObject {
         do {
             let resp = try await c.login()
             account = acc; client = c; userInfo = resp.userInfo
+            applyConnectionLimit(isM3U: acc.isM3U)
             if let data = try? JSONEncoder().encode(acc) { Keychain.save(data) }
             rememberAccount(acc)
             epg = EPGIndex(); epgTask?.cancel(); epgTask = nil; epgLoading = false; epgToken = UUID()
@@ -183,6 +184,7 @@ final class AppState: ObservableObject {
         phase = .loggingIn
         do {
             userInfo = try await c.login().userInfo
+            applyConnectionLimit(isM3U: c.isM3U)
             phase = .loggedIn
         } catch XtreamError.notAuthenticated {
             loginError = errorText(XtreamError.notAuthenticated)
@@ -205,6 +207,20 @@ final class AppState: ObservableObject {
         m3uEPGURL = nil
         resetCaches()
         phase = .loggedOut
+    }
+
+    /// Limite di connessioni dell'abbonamento (user_info.max_connections), dopo il login.
+    /// - I download non ne aprono più di quante ne ammette il server.
+    /// - Con UNA sola connessione le dirette in VLC passano a MPEG-TS, se l'utente non
+    ///   ha scelto un formato: dopo un .ts il server libera la connessione in ~10 s,
+    ///   dopo HLS fino a ~40 s (zapping molto più rapido). AirPlay e Chromecast usano
+    ///   comunque la versione .m3u8 (vedi AirPlayPlayerView.compatibleURL).
+    private func applyConnectionLimit(isM3U: Bool) {
+        DownloadManager.shared.setServerConnectionLimit(userInfo?.maxConnections)
+        if !isM3U, userInfo?.maxConnections == 1,
+           defaults.string(forKey: "liveFormat") == nil, preferredFormat != .ts {
+            preferredFormat = .ts
+        }
     }
 
     private func rebuildClient() {

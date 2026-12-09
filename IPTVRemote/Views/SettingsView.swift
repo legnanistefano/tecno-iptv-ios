@@ -52,7 +52,9 @@ struct SettingsView: View {
                 } header: {
                     Text("Riproduzione")
                 } footer: {
-                    Text("Il lettore VLC integrato riproduce sia HLS che MPEG-TS. Cambia formato solo se un canale non parte: alcuni server offrono la diretta in uno solo dei due.")
+                    Text(app.userInfo?.maxConnections == 1
+                         ? "Il lettore VLC integrato riproduce sia HLS che MPEG-TS. Con una sola connessione MPEG-TS libera il server prima (≈10 s invece di ≈40 s): zapping più rapido. AirPlay e Chromecast usano comunque HLS."
+                         : "Il lettore VLC integrato riproduce sia HLS che MPEG-TS. Cambia formato solo se un canale non parte: alcuni server offrono la diretta in uno solo dei due.")
                 }
 
                 Section {

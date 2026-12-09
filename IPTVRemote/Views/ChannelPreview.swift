@@ -22,7 +22,10 @@ struct ChannelPreviewSettingsSection: View {
         } header: {
             Text("Live TV")
         } footer: {
-            Text("Tenendo premuto un canale nella lista (o nei risultati di Cerca) compare un'anteprima dal vivo, senza audio, con il programma in onda. Non vale per i canali bloccati dal controllo genitori.")
+            Text("Tenendo premuto un canale nella lista (o nei risultati di Cerca) compare un'anteprima dal vivo, senza audio, con il programma in onda. Non vale per i canali bloccati dal controllo genitori."
+                 + (AppState.current?.userInfo?.maxConnections == 1
+                    ? " Il tuo abbonamento ammette una sola connessione: l'anteprima la occupa e, chiusa, il server la libera dopo qualche decina di secondi (aprire subito un altro canale può richiedere un'attesa)."
+                    : ""))
         }
     }
 }
@@ -201,6 +204,7 @@ struct ChannelPreviewCard: View {
     @State private var vpnBlocked = false
     @State private var noURL = false
     @State private var miniBusy = false     // onda5-fix: mini-lettore attivo, niente secondo flusso
+    @State private var slotBusy = false     // una sola connessione, già usata da Chromecast o da un download
 
     private let width: CGFloat = 320
     private var height: CGFloat { width * 9 / 16 }
@@ -217,12 +221,13 @@ struct ChannelPreviewCard: View {
                     PreviewStatusOverlay(vlc: vlc)
                 } else {
                     Poster(url: channel.icon, width: 96, height: 96, corner: 14, contentMode: .fit)
-                    if vpnBlocked || noURL || miniBusy {
+                    if vpnBlocked || noURL || miniBusy || slotBusy {
                         VStack {
                             Spacer()
-                            Label(miniBusy ? "Anteprima non disponibile con il mini-lettore attivo"
+                            Label(slotBusy ? "Anteprima disattivata: una sola connessione"
+                                  : miniBusy ? "Anteprima non disponibile con il mini-lettore attivo"
                                   : (vpnBlocked ? "Anteprima senza VPN non disponibile" : "Anteprima non disponibile"),
-                                  systemImage: miniBusy ? "pip" : (vpnBlocked ? "lock.shield" : "tv.slash"))
+                                  systemImage: slotBusy ? "1.circle" : miniBusy ? "pip" : (vpnBlocked ? "lock.shield" : "tv.slash"))
                                 .font(.caption)
                                 .foregroundStyle(.white)
                                 .padding(.horizontal, 8).padding(.vertical, 4)
@@ -305,6 +310,13 @@ struct ChannelPreviewCard: View {
             return
         }
         // <<< onda5-fix
+        // Una sola connessione già occupata da Chromecast o da un download: l'anteprima
+        // riceverebbe 403 (e ruberebbe la connessione appena si libera).
+        if app.userInfo?.maxConnections == 1
+            && (CastManager.shared.isCasting || DownloadManager.shared.activeCount > 0) {
+            slotBusy = true
+            return
+        }
         // Controllo VPN: senza VPN (se richiesta) niente flusso aperto dall'anteprima.
         if VPNMonitor.shared.needsGate(for: url) {
             vpnBlocked = true

@@ -137,7 +137,10 @@ final class VLCController: NSObject, ObservableObject {
     private var isRestarting = false      // ignora il .stopped generato da noi
     /// Tentativi di riconnessione della serie in corso (anche per "Riconnessione… (n)").
     @Published private(set) var retryCount = 0
-    private let maxRetries = 6
+    /// On demand: 9 tentativi (attese 1,2,4,8,8,8,8,8,8 s ≈ 55 s più i tentativi):
+    /// coprono i ~40 s in cui il server tiene la connessione dopo una diretta HLS
+    /// (abbonamenti con una sola connessione: film o archivio subito dopo un canale).
+    private let maxRetries = 9
     /// Diretta: tentativi ravvicinati per ~1 minuto. Il server a volte tiene occupato
     /// per qualche secondo un canale appena chiuso (es. multischermo → schermo intero).
     let maxLiveRetries = 20
@@ -353,7 +356,7 @@ final class VLCController: NSObject, ObservableObject {
         return Double(ms) / 1000.0
     }
 
-    // MARK: - riconnessione automatica (VOD: backoff 1,2,4,8,15,15 s; diretta: 1,2,3,3… s per ~1 min)
+    // MARK: - riconnessione automatica (VOD: backoff 1,2,4,8,8,8,8,8,8 s; diretta: 1,2,3,3… s per ~1 min)
 
     private func handlePossibleDrop() {
         // Il flusso è caduto: la registrazione in corso si chiude qui (file salvato).
@@ -404,7 +407,7 @@ final class VLCController: NSObject, ObservableObject {
         buffering = true
         failed = false
         let delay = isLive ? min(Double(retryCount), 3.0)
-                           : min(pow(2.0, Double(retryCount - 1)), 15.0)
+                           : min(pow(2.0, Double(retryCount - 1)), 8.0)
         let resumeMs = isLive ? Int32(0) : Int32(max(0, lastSeconds) * 1000)
         retryScheduled = true
         let work = DispatchWorkItem { [weak self] in

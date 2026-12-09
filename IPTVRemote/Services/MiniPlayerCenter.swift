@@ -56,6 +56,9 @@ final class MiniPlayerCenter: ObservableObject {
     private var tickTask: Task<Void, Never>?
     private var sleepFading = false
     private var observers: [NSObjectProtocol] = []
+    /// Zapping dal mini (schermata di blocco, Watch) in attesa: si apre solo l'ultimo canale.
+    private var zapTask: Task<Void, Never>?
+    private var pendingZap: (controller: VLCController, url: URL)?
 
     private init() {
         let nc = NotificationCenter.default
@@ -102,6 +105,7 @@ final class MiniPlayerCenter: ObservableObject {
     /// Tocco sul mini: riapre lo schermo intero con lo stesso lettore.
     func expand() {
         guard let s = session, restoring == nil else { return }
+        flushPendingZap()
         release(s, handOff: true)
         claimed = s.controller
         handedSleepDeadline = s.sleepDeadline
@@ -126,6 +130,7 @@ final class MiniPlayerCenter: ObservableObject {
         guard let c = claimed, c === ctl else { return false }
         claimed = nil
         if let s = session, s.controller === ctl {
+            flushPendingZap()
             handedSleepDeadline = s.sleepDeadline
             release(s, handOff: true)
             session = nil
@@ -149,6 +154,7 @@ final class MiniPlayerCenter: ObservableObject {
 
     /// Ferma il mini (X, swipe giù, Watch, nuovo contenuto, multischermo, logout).
     func stop() {
+        cancelPendingZap()
         claimed = nil
         handedSleepDeadline = nil
         guard let s = session else { return }
@@ -225,6 +231,7 @@ final class MiniPlayerCenter: ObservableObject {
 
     /// Chiusura a fine contenuto: la ripresa è già stata azzerata, non sovrascriverla.
     private func stopKeepingResume() {
+        cancelPendingZap()
         claimed = nil
         guard let s = session else { return }
         release(s)
@@ -244,10 +251,34 @@ final class MiniPlayerCenter: ObservableObject {
         s.title = ch.name
         s.url = u
         session = s
-        s.controller.switchTo(url: u, live: true)
+        // Breve attesa: premendo più volte di fila (alla cieca, dalla schermata di blocco)
+        // si apre solo l'ultimo canale. Con una sola connessione ogni flusso intermedio
+        // terrebbe occupato il server per 10–40 s.
+        pendingZap = (s.controller, u)
+        zapTask?.cancel()
+        let wait: UInt64 = app?.userInfo?.maxConnections == 1 ? 1_200_000_000 : 800_000_000
+        zapTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: wait)
+            guard !Task.isCancelled, let self else { return }
+            self.flushPendingZap()
+        }
         UserDefaults.standard.set(ch.streamId, forKey: "lastLiveChannel")
         app?.noteRecentChannel(ch.streamId)
         updateNowPlaying()
+    }
+
+    /// Apre subito il canale dello zapping in attesa (anche prima di passare allo schermo intero).
+    private func flushPendingZap() {
+        zapTask?.cancel(); zapTask = nil
+        guard let p = pendingZap else { return }
+        pendingZap = nil
+        guard let s = session, s.controller === p.controller, s.url == p.url else { return }
+        p.controller.switchTo(url: p.url, live: true)
+    }
+
+    private func cancelPendingZap() {
+        zapTask?.cancel(); zapTask = nil
+        pendingZap = nil
     }
 
     // MARK: - schermata di blocco e Watch

@@ -39,6 +39,8 @@ struct MultiViewScreen: View {
     @State private var wasLandscape = false
     /// Istruzioni per vedere il multischermo sulla TV (duplicazione dello schermo).
     @State private var showTVHelp = false
+    /// Avviso (una volta sola) per gli abbonamenti con una sola connessione.
+    @State private var showSingleNotice = false
     /// Chiave del multischermo in ScreenWake (blocco automatico dello schermo).
     @State private var screenWakeKey = "multiview-" + UUID().uuidString
 
@@ -94,6 +96,11 @@ struct MultiViewScreen: View {
             }
         }
         .sheet(isPresented: $showTVHelp) { MultiViewTVHelp() }
+        .alert("Una sola connessione", isPresented: $showSingleNotice) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("Il tuo abbonamento ammette una sola connessione: un riquadro alla volta è dal vivo (tocca un riquadro per passare a quello). Per vedere più canali sulla TV usa Duplica schermo.")
+        }
         .sheet(item: $pickerTile) { tile in
             MultiViewChannelPicker(
                 channels: channels,
@@ -283,6 +290,10 @@ struct MultiViewScreen: View {
         model.setup(app: app,
                     layout: MultiViewLayout(rawValue: savedLayout) ?? .quad,
                     candidates: initialCandidates())
+        if model.singleConnection && !UserDefaults.standard.bool(forKey: "multiViewSingleNoticeShown") {
+            UserDefaults.standard.set(true, forKey: "multiViewSingleNoticeShown")
+            showSingleNotice = true
+        }
         guard let first = model.firstURL else { return }
         // Controllo VPN prima di aprire i flussi.
         let vpn = VPNMonitor.shared

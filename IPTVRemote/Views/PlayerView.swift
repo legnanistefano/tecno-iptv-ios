@@ -1,4 +1,5 @@
 import SwiftUI
+import Combine
 import AVFoundation
 import MediaPlayer
 import XtreamKit
@@ -311,6 +312,11 @@ struct PlayerView: View {
         // Link tecno://tab/… o ricerca (widget, Siri): chiudi il player, la scheda richiesta deve vedersi.
         .onReceive(app.$pendingTab) { t in if t != nil { dismiss() } }
         .onReceive(app.$pendingSearch) { q in if q != nil { dismiss() } }
+        // Chromecast: se la TV si ferma a pannello chiuso, VLC riparte. @Published avvisa
+        // prima di cambiare il valore: isCasting si legge al giro successivo.
+        .onReceive(CastManager.shared.$playback.combineLatest(CastManager.shared.$connection)) { _ in
+            DispatchQueue.main.async { resumeAfterCastIfNeeded() }
+        }
         .onChange(of: vlc.playing) { _ in updateNowPlaying() }
         // Schermo acceso solo mentre si guarda (vedi keepsScreenOn).
         .onChange(of: keepsScreenOn) { on in ScreenWake.keepAwake(on, by: screenWakeKey) }
@@ -396,6 +402,9 @@ struct PlayerView: View {
 
     // MARK: - overlay di stato
 
+    /// L'abbonamento ammette una sola connessione (user_info.max_connections = 1).
+    private var singleConnection: Bool { app.userInfo?.maxConnections == 1 }
+
     @ViewBuilder private var statusOverlay: some View {
         if vlc.failed {
             VStack(spacing: 12) {
@@ -403,13 +412,24 @@ struct PlayerView: View {
                     .font(.largeTitle).foregroundStyle(.orange)
                 Text("Impossibile riprodurre questo flusso.")
                     .font(.headline)
-                if live {
+                if singleConnection {
+                    // Con una sola connessione la causa tipica è un altro flusso ancora aperto.
+                    Text("Il server rifiuta la connessione: l'abbonamento ne ammette una sola. Chiudi altri dispositivi o trasmissioni (Chromecast, AirPlay, download) e riprova.")
+                        .font(.caption).foregroundStyle(.white.opacity(0.7))
+                } else if live {
                     Text("Se succede con tanti canali, cambia formato (HLS / MPEG-TS) in Impostazioni.")
                         .font(.caption).foregroundStyle(.white.opacity(0.7))
                 }
                 HStack(spacing: 12) {
                     Button { vlc.retryNow() } label: { Label("Riprova", systemImage: "arrow.clockwise") }
                         .buttonStyle(.borderedProminent)
+                    if singleConnection && CastManager.shared.isCasting {
+                        Button {
+                            CastManager.shared.disconnect()
+                            castTookOver = false
+                        } label: { Label("Ferma la TV", systemImage: "tv.slash") }
+                            .buttonStyle(.bordered)
+                    }
                     if isTimeshifted {
                         Button { returnToLive() } label: {
                             Label("Torna alla diretta", systemImage: "dot.radiowaves.left.and.right")
@@ -429,8 +449,18 @@ struct PlayerView: View {
             VStack(spacing: 12) {
                 ProgressView().tint(.white).scaleEffect(1.4)
                 if vlc.reconnecting {
-                    Text(vlc.retryCount > 1 ? "Riconnessione… (\(vlc.retryCount))" : "Riconnessione…")
-                        .font(.subheadline).foregroundStyle(.white.opacity(0.85))
+                    if singleConnection {
+                        // Con una sola connessione un 403 vuol dire quasi sempre "server non ancora libero".
+                        Text("Attendo che il server liberi la connessione…")
+                            .font(.subheadline).foregroundStyle(.white.opacity(0.85))
+                        Text("L'abbonamento ammette una sola connessione: dopo un cambio canale il server la libera in qualche decina di secondi.")
+                            .font(.caption).foregroundStyle(.white.opacity(0.65))
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 32)
+                    } else {
+                        Text(vlc.retryCount > 1 ? "Riconnessione… (\(vlc.retryCount))" : "Riconnessione…")
+                            .font(.subheadline).foregroundStyle(.white.opacity(0.85))
+                    }
                 }
             }
             .allowsHitTesting(false)
@@ -986,6 +1016,9 @@ struct PlayerView: View {
         archiveEnd = nil
         if live, index < channels.count, app.client?.playbackURL(live: channels[index]) != nil {
             openLive(index)
+            if singleConnection {
+                showToast("Il server sta liberando la connessione della TV: ripresa tra pochi secondi")
+            }
         } else {
             vlc.retryNow(at: live ? nil : (secs > 5 ? secs : start))
         }
@@ -1097,8 +1130,11 @@ struct PlayerView: View {
         // Breve attesa: premendo più volte di fila si salta ai canali successivi
         // senza aprire ogni flusso intermedio.
         zapTask?.cancel()
+        // Con una sola connessione si aspetta di più: ogni flusso intermedio aperto
+        // terrebbe occupato il server per 10–40 s.
+        let wait: UInt64 = singleConnection ? 900_000_000 : 350_000_000
         zapTask = Task {
-            try? await Task.sleep(nanoseconds: 350_000_000)
+            try? await Task.sleep(nanoseconds: wait)
             guard !Task.isCancelled else { return }
             openLive(target)
         }
@@ -1554,6 +1590,7 @@ struct PlayerView: View {
         guard !didBegin else { return }
         didBegin = true
         let start = (!live && currentResumeKey != nil) ? app.resumePosition(currentResumeKey!) : 0
+        pauseDownloadsIfSingleConnection()
         // >>> onda5-mini
         if continuingFromMini {
             vlc.prepareForFullScreen()            // dal mini-lettore: stesso flusso (diretta o film), continua
@@ -1575,6 +1612,32 @@ struct PlayerView: View {
         startTicker()
         showControls = true
         scheduleHide()
+    }
+
+    /// Con una sola connessione un download in corso la occuperebbe: il server
+    /// rifiuterebbe (403) il flusso finché il download non finisce. Si mette in pausa
+    /// (conservando i dati di ripresa: si riprende a mano da Download).
+    private func pauseDownloadsIfSingleConnection() {
+        guard singleConnection, !url.isFileURL, !continuingFromMini else { return }
+        let dm = DownloadManager.shared
+        let running = dm.items.filter { $0.state == .downloading }
+        guard !running.isEmpty else { return }
+        for it in running { dm.pause(id: it.id) }
+        showToast("Download in pausa: l'abbonamento ammette una sola connessione")
+    }
+
+    /// La TV (Chromecast) ha smesso di trasmettere a pannello chiuso (errore, Ferma dal
+    /// telecomando della TV, TV spenta): si riprende con VLC sull'iPhone.
+    private func resumeAfterCastIfNeeded() {
+        guard castTookOver, chromecast == nil, !CastManager.shared.isCasting, vlc.onEnded != nil else { return }
+        castTookOver = false
+        let p = CastManager.shared.position
+        vlc.retryNow(at: live ? nil : (p > 5 ? p : nil))
+        registerRemote()
+        if let e = CastManager.shared.errorText {
+            showToast(e)
+            CastManager.shared.errorText = nil
+        }
     }
 
     private func teardown() {

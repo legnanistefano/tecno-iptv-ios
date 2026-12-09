@@ -215,6 +215,16 @@ struct CastPickerSheet: View {
                         }
                         Text(stateLabel).font(.caption).foregroundStyle(.secondary)
                     }
+                    if let r = cast.retryText {
+                        Text(r)
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                            .multilineTextAlignment(.center)
+                        Text("L'abbonamento ammette una sola connessione: il server libera quella dell'iPhone dopo qualche decina di secondi.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                    }
                 }
                 .padding(.top, 8)
 

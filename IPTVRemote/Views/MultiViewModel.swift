@@ -60,6 +60,11 @@ final class MultiViewModel: ObservableObject {
 
     var selectedTile: MultiViewTile? { tiles.first { $0.id == selectedID } }
 
+    /// L'abbonamento ammette UNA sola connessione: è dal vivo solo il riquadro
+    /// selezionato (gli altri riceverebbero 403 e martellerebbero il server).
+    /// Toccando un altro riquadro il flusso passa a quello.
+    var singleConnection: Bool { app?.userInfo?.maxConnections == 1 }
+
     /// Indirizzo del primo riquadro (per il controllo VPN prima di partire).
     var firstURL: URL? {
         guard let t = tiles.first else { return nil }
@@ -93,6 +98,10 @@ final class MultiViewModel: ObservableObject {
         if let i = ordered.firstIndex(where: { $0.id == selectedID }) {
             ordered.insert(ordered.remove(at: i), at: 0)
         }
+        if singleConnection {
+            if let t = ordered.first, !t.vlc.isRunning { start(t, delaySteps: 0) }
+            return
+        }
         // Un riquadro col lettore ancora acceso (ripreso dallo schermo intero) non si riapre.
         for (i, t) in ordered.filter({ !$0.vlc.isRunning }).enumerated() { start(t, delaySteps: i) }
     }
@@ -107,6 +116,7 @@ final class MultiViewModel: ObservableObject {
     /// "Riprova" su un riquadro in errore.
     func retry(_ t: MultiViewTile) {
         guard running, !backgrounded else { return }
+        if singleConnection && t.id != selectedID { select(t); return }
         start(t, delaySteps: 0)
     }
 
@@ -244,7 +254,13 @@ final class MultiViewModel: ObservableObject {
 
     func select(_ t: MultiViewTile) {
         guard selectedID != t.id else { return }
+        let old = selectedTile
         selectedID = t.id
+        if singleConnection && running && !backgrounded {
+            // Una sola connessione: si chiude il riquadro di prima e parte questo.
+            if let old { stopTile(old) }
+            if !t.vlc.isRunning { start(t, delaySteps: 0) }
+        }
         for tile in tiles { applyAudio(tile) }
     }
 
@@ -274,10 +290,10 @@ final class MultiViewModel: ObservableObject {
         guard t.channel.streamId != ch.streamId else { return }
         if let other = tiles.first(where: { $0 !== t && $0.channel.streamId == ch.streamId }) {
             other.channel = t.channel
-            if running && !backgrounded { start(other, delaySteps: 1) }
+            if running && !backgrounded && (!singleConnection || other.id == selectedID) { start(other, delaySteps: 1) }
         }
         t.channel = ch
-        if running && !backgrounded { start(t, delaySteps: 0) }
+        if running && !backgrounded && (!singleConnection || t.id == selectedID) { start(t, delaySteps: 0) }
     }
 
     /// Cambia la disposizione: da 2 a 4 aggiunge i canali successivi della lista,
@@ -300,7 +316,7 @@ final class MultiViewModel: ObservableObject {
             let added = extra.map { MultiViewTile(channel: $0) }
             tiles.append(contentsOf: added)
             if selectedID == nil { selectedID = tiles.first?.id }
-            if running && !backgrounded {
+            if running && !backgrounded && !singleConnection {
                 for (i, t) in added.enumerated() { start(t, delaySteps: i) }
             }
         }
@@ -324,7 +340,7 @@ final class MultiViewModel: ObservableObject {
         for t in tiles {
             if t.id == selectedID {
                 t.vlc.enterForeground()
-            } else {
+            } else if !singleConnection {
                 start(t, delaySteps: step)
                 step += 1
             }

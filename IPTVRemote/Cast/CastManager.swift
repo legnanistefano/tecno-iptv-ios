@@ -61,6 +61,9 @@ final class CastManager: ObservableObject {
     @Published private(set) var loading = false
 
     @Published var errorText: String?
+    /// La TV ha avuto un errore (di solito 403: il server tiene ancora la connessione
+    /// dell'iPhone) e si riprova da soli: testo da mostrare nel pannello.
+    @Published private(set) var retryText: String?
 
     private var gckDevices: [String: GCKDevice] = [:]
     private var pendingMedia: CastMedia?        // da caricare appena la sessione è collegata
@@ -70,6 +73,9 @@ final class CastManager: ObservableObject {
     private var lastMedia: CastMedia?
     private var uiActive = false
     private var pollTask: Task<Void, Never>?
+    private var retryStartedAt: Date?
+    private var retryCount = 0
+    private var retryTask: Task<Void, Never>?
 
     private init() {}
 
@@ -113,12 +119,17 @@ final class CastManager: ObservableObject {
         guard pollTask == nil else { return }
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 500_000_000)
+                // A pannello chiuso basta un controllo più rado (si segue comunque la TV
+                // per accorgersi se si ferma: PlayerView fa ripartire VLC).
+                let interval: UInt64 = (self?.uiActive ?? false) ? 500_000_000 : 1_500_000_000
+                try? await Task.sleep(nanoseconds: interval)
                 guard let self, !Task.isCancelled else { return }
                 self.refresh()
-                // Pannello chiuso e nulla in sospeso: smetti di interrogare il SDK.
+                // Pannello chiuso e nulla in sospeso né in onda: smetti di interrogare il SDK.
                 if !self.uiActive && self.pendingMedia == nil && self.pendingDevice == nil
-                    && self.loadRequest == nil && self.connection != .connecting {
+                    && self.loadRequest == nil && self.connection != .connecting
+                    && !(self.connection == .connected && (self.playback != .idle || self.loading))
+                    && self.retryTask == nil {
                     self.pollTask = nil
                     return
                 }
@@ -135,7 +146,7 @@ final class CastManager: ObservableObject {
 
     /// La TV sta trasmettendo o sta per farlo (collegamento/caricamento in corso).
     var isCasting: Bool {
-        if pendingMedia != nil { return true }
+        if pendingMedia != nil || retryTask != nil { return true }
         return connection == .connected && (playback != .idle || loading)
     }
 
@@ -205,6 +216,8 @@ final class CastManager: ObservableObject {
 
     private func refreshMedia(_ client: GCKRemoteMediaClient?, connected: Bool) {
         guard connected, let client else {
+            // Sessione chiusa: nessun tentativo da fare.
+            if connection == .disconnected && (retryTask != nil || retryStartedAt != nil) { resetRetry() }
             if playback != .idle { playback = .idle }
             if loading && pendingMedia == nil && connection == .disconnected { loading = false }
             return
@@ -212,7 +225,7 @@ final class CastManager: ObservableObject {
         // Esito della richiesta di caricamento.
         if let r = loadRequest, !r.inProgress {
             loadRequest = nil
-            if let e = r.error {
+            if let e = r.error, !scheduleRetry() {
                 loading = false
                 errorText = Self.loadErrorText(e.localizedDescription)
             }
@@ -233,11 +246,15 @@ final class CastManager: ObservableObject {
         // del contenuto precedente: si decide solo a richiesta conclusa.
         if state != .idle {
             if loading && loadRequest == nil { loading = false }
-        } else if loadRequest == nil && status.idleReason == .error && (loading || playback != .idle) {
-            // Il Chromecast non è riuscito ad aprire il flusso (o l'ha perso).
-            loading = false
-            loadRequest = nil
-            errorText = Self.loadErrorText(nil)
+            if state == .playing && (retryTask != nil || retryStartedAt != nil) { resetRetry() }
+        } else if loadRequest == nil && retryTask == nil && status.idleReason == .error && (loading || playback != .idle) {
+            // Il Chromecast non è riuscito ad aprire il flusso (o l'ha perso): di solito
+            // il server tiene ancora la connessione dell'iPhone, quindi si riprova.
+            if !scheduleRetry() {
+                loading = false
+                loadRequest = nil
+                errorText = Self.loadErrorText(nil)
+            }
         } else if status.idleReason == .finished || status.idleReason == .cancelled {
             if loading && loadRequest == nil { loading = false }
         }
@@ -263,6 +280,7 @@ final class CastManager: ObservableObject {
     func cast(_ media: CastMedia, to device: CastDevice) {
         setUpIfNeeded()
         errorText = nil
+        resetRetry()
         guard let gck = gckDevices[device.id] else {
             errorText = "\(device.name) non è più raggiungibile. Riprova la ricerca."
             return
@@ -293,6 +311,7 @@ final class CastManager: ObservableObject {
 
     /// Chiude la sessione e ferma la riproduzione sulla TV.
     func disconnect() {
+        resetRetry()
         connectStartedAt = nil
         pendingMedia = nil
         pendingDevice = nil
@@ -323,6 +342,7 @@ final class CastManager: ObservableObject {
 
     func loadMedia(_ media: CastMedia) {
         errorText = nil
+        resetRetry()
         lastMedia = media
         position = media.live ? 0 : max(0, media.startSeconds)
         duration = 0
@@ -403,10 +423,48 @@ final class CastManager: ObservableObject {
 
     /// Ferma la riproduzione sulla TV (resta collegato).
     func stopMedia() {
+        resetRetry()
         loadRequest = nil
         loading = false
         currentClient?.stop()
         playback = .idle
+    }
+
+    // MARK: - riprova (connessione unica occupata)
+
+    /// La TV non ha aperto il flusso: molti abbonamenti ammettono UNA connessione e il
+    /// server tiene quella dell'iPhone per 10–40 s dopo che VLC si è fermato (403).
+    /// Si riprova dopo 10 s e poi ogni 15 s, per al massimo 120 s.
+    /// Restituisce false se non si riprova più (si mostra l'errore).
+    private func scheduleRetry() -> Bool {
+        if retryTask != nil { return true }
+        guard let m = lastMedia, connection == .connected else { return false }
+        let start = retryStartedAt ?? Date()
+        retryStartedAt = start
+        guard Date().timeIntervalSince(start) < 120 else { resetRetry(); return false }
+        retryCount += 1
+        retryText = "La TV aspetta che il server liberi la connessione… (tentativo \(retryCount + 1))"
+        loading = true
+        let delay: UInt64 = retryCount == 1 ? 10 : 15
+        let resume = CastMedia(url: m.url, title: m.title, live: m.live,
+                               startSeconds: m.live ? 0 : (position > 5 ? position : m.startSeconds),
+                               contentType: m.contentType)
+        retryTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: delay * 1_000_000_000)
+            guard let self, !Task.isCancelled else { return }
+            self.retryTask = nil
+            if self.connection == .connected { self.send(resume) }
+        }
+        startPolling()
+        return true
+    }
+
+    private func resetRetry() {
+        retryTask?.cancel()
+        retryTask = nil
+        retryStartedAt = nil
+        retryCount = 0
+        if retryText != nil { retryText = nil }
     }
 
     private var currentClient: GCKRemoteMediaClient? {

@@ -482,6 +482,7 @@ final class DownloadManager: NSObject, ObservableObject {
             return
         }
         requeueRequested.remove(fileName)
+        busyRetries[fileName] = nil
         items[i].state = .completed
         items[i].fractionCompleted = 1
         let size = fileSize(items[i].fileURL)
@@ -491,6 +492,39 @@ final class DownloadManager: NSObject, ObservableObject {
         removeResumeData(fileName: fileName)
         save()
         pumpQueue()
+    }
+
+    /// Tentativi già fatti, per file, dopo un rifiuto "connessione occupata" (solo in memoria).
+    private var busyRetries: [String: Int] = [:]
+
+    /// Il server ha rifiutato il download (403/429/458) perché l'unica connessione
+    /// dell'abbonamento è ancora occupata (di solito dal lettore appena chiuso: il server
+    /// la libera dopo 10–40 s). Invece di fallire subito si rimette in coda e si riprova
+    /// fra 15 s, fino a 6 volte.
+    private func requeueAfterBusy(fileName name: String, code: Int) {
+        requeueRequested.remove(name)
+        guard let i = idx(fileName: name) else {
+            if cancelRequested.remove(name) != nil { pumpQueue() }
+            return
+        }
+        guard items[i].state == .downloading else { pumpQueue(); return }
+        // Messo in pausa dall'utente proprio adesso: resta in pausa.
+        if pauseRequested.contains(name) { markPaused(fileName: name); return }
+        let n = (busyRetries[name] ?? 0) + 1
+        guard n <= 6 else {
+            busyRetries[name] = nil
+            markFailed(fileName: name, message: "Errore del server (HTTP \(code))")
+            return
+        }
+        busyRetries[name] = n
+        items[i].state = .queued
+        items[i].queuedAt = Date()
+        items[i].errorMessage = "Attendo che il server liberi la connessione…"
+        save()
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 15_000_000_000)
+            self?.pumpQueue()
+        }
     }
 
     private func markFailed(fileName: String, message: String) {
@@ -676,7 +710,12 @@ extension DownloadManager: URLSessionDownloadDelegate {
         // download "riuscito" della pagina di errore: non va salvato come film.
         if let http = downloadTask.response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             let code = http.statusCode
-            Task { @MainActor in self.markFailed(fileName: name, message: "Errore del server (HTTP \(code))") }
+            if code == 403 || code == 429 || code == 458 {
+                // Spesso è solo la connessione unica ancora occupata: si riprova da soli.
+                Task { @MainActor in self.requeueAfterBusy(fileName: name, code: code) }
+            } else {
+                Task { @MainActor in self.markFailed(fileName: name, message: "Errore del server (HTTP \(code))") }
+            }
             return
         }
         if let mime = downloadTask.response?.mimeType?.lowercased(),

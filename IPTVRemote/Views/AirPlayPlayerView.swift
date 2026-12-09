@@ -33,7 +33,8 @@ struct AirPlayPlayerView: View {
                 .accessibilityLabel("Chiudi")
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title).font(.headline).lineLimit(1)
-                    Text(model.onExternalScreen ? "In onda sullo schermo esterno" : "Tocca l'icona AirPlay e scegli TV o auto")
+                    Text(model.onExternalScreen ? "In onda sullo schermo esterno"
+                         : (model.awaitingRoute ? "Scegli la TV: il video parte lì" : "Tocca l'icona AirPlay e scegli TV o auto"))
                         .font(.caption2).foregroundStyle(.white.opacity(0.75))
                 }
                 .foregroundStyle(.white)
@@ -47,12 +48,38 @@ struct AirPlayPlayerView: View {
             // altrimenti si sovrappongono.
             .padding(.top, 64)
 
-            if let w = model.waitingText {
+            if model.awaitingRoute {
+                // Il flusso non è ancora aperto: parte direttamente sulla TV scelta
+                // (l'iPhone non occupa l'unica connessione dell'abbonamento).
+                VStack(spacing: 12) {
+                    Image(systemName: "airplayvideo").font(.system(size: 44))
+                    Text("Tocca AirPlay in alto a destra e scegli la TV: il video parte direttamente lì.")
+                        .font(.subheadline).multilineTextAlignment(.center)
+                    Button { model.startPendingHere() } label: {
+                        Label("Guarda sull'iPhone", systemImage: "iphone")
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.white)
+                }
+                .foregroundStyle(.white)
+                .padding(20)
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
+                .padding(.horizontal, 32)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let w = model.waitingText {
                 VStack(spacing: 10) {
                     ProgressView().tint(.white)
                     Text(w).font(.footnote).multilineTextAlignment(.center)
-                    Text("L'abbonamento ammette una sola connessione: il server la libera dopo qualche secondo.")
-                        .font(.caption2).multilineTextAlignment(.center).foregroundStyle(.white.opacity(0.7))
+                    if model.serverBusy {
+                        Text("L'abbonamento ammette una sola connessione: il server la libera dopo qualche decina di secondi.")
+                            .font(.caption2).multilineTextAlignment(.center).foregroundStyle(.white.opacity(0.7))
+                    }
+                    if let d = model.diagnostic {
+                        Text(d)
+                            .font(.caption2.monospaced())
+                            .multilineTextAlignment(.center)
+                            .foregroundStyle(.white.opacity(0.6))
+                    }
                 }
                 .foregroundStyle(.white)
                 .padding(16)
@@ -85,7 +112,8 @@ struct AirPlayPlayerView: View {
         .onAppear {
             // Schermo acceso solo se il video si vede sull'iPhone (vedi AirPlayPlaybackModel):
             // con il video su TV/auto l'iPhone può bloccarsi e la trasmissione continua.
-            model.play(url, startSeconds: startSeconds)
+            // Il flusso parte quando si sceglie la TV (o con "Guarda sull'iPhone").
+            model.playWhenRouted(url, startSeconds: startSeconds)
         }
         .onDisappear {
             // stop() lascia lo schermo libero: lo riprende PlayerView quando VLC riparte.
@@ -156,9 +184,28 @@ final class AirPlayPlaybackModel: ObservableObject {
     @Published private(set) var isPlaying = false
     @Published private(set) var elapsed: Double = 0
     @Published private(set) var duration: Double = 0
+    /// Testo mostrato mentre si riprova (server che libera la connessione, flusso fermo).
+    /// Durante l'attesa lo schermo resta acceso e l'app chiede tempo in background:
+    /// a iPhone bloccato, senza audio in corso, iOS la sospenderebbe e i tentativi
+    /// non partirebbero più (la TV resterebbe ferma).
+    @Published var waitingText: String? {
+        didSet {
+            updateScreenWake()
+            holdBackground(waitingText != nil)
+        }
+    }
+    /// L'ultimo errore indica la connessione occupata (403…): si spiega il perché.
+    @Published private(set) var serverBusy = false
+    /// Diagnostica visibile: ultimo errore (codice HTTP), tentativo, secondi di attesa.
+    @Published private(set) var diagnostic: String?
+    /// AirPlay: il flusso non si apre finché non si sceglie la TV (vedi `playWhenRouted`).
+    @Published private(set) var awaitingRoute = false
     /// Chiamata a ogni aggiornamento di avanzamento o di play/pausa (schermata di blocco).
     var onUpdate: (() -> Void)?
     private var observations: [NSKeyValueObservation] = []
+    /// Osservatori dell'item corrente: sostituiti a ogni caricamento.
+    private var itemStatusObservation: NSKeyValueObservation?
+    private var itemObservers: [NSObjectProtocol] = []
     private var timeObserver: Any?
     /// Chiave di questo lettore in ScreenWake (blocco automatico dello schermo).
     private let wakeHolder = "system-player-" + UUID().uuidString
@@ -171,23 +218,36 @@ final class AirPlayPlaybackModel: ObservableObject {
         observations.append(player.observe(\.isExternalPlaybackActive, options: [.initial, .new]) { [weak self] p, _ in
             let active = p.isExternalPlaybackActive
             Task { @MainActor in
-                self?.onExternalScreen = active
-                self?.updateScreenWake()
+                guard let self else { return }
+                // Cambio di destinazione (iPhone ↔ TV) durante i tentativi: la finestra riparte.
+                if active != self.onExternalScreen, self.failureSeriesStart != nil {
+                    self.failureSeriesStart = Date()
+                }
+                self.onExternalScreen = active
+                self.updateScreenWake()
             }
         })
-        observations.append(player.observe(\.timeControlStatus, options: [.initial, .new]) { [weak self] _, _ in
-            Task { @MainActor in self?.updateScreenWake() }
+        observations.append(player.observe(\.timeControlStatus, options: [.initial, .new]) { [weak self] p, _ in
+            let playing = p.timeControlStatus == .playing
+            Task { @MainActor in
+                guard let self else { return }
+                if playing { self.playbackStarted() }
+                self.updateScreenWake()
+            }
         })
     }
 
-    /// Schermo dell'iPhone sempre acceso solo se il video si vede QUI e sta andando
-    /// (o si sta caricando). Con il video su TV/auto via AirPlay, in pausa o a lettore
-    /// fermo, iOS può bloccare lo schermo come al solito.
+    /// Schermo dell'iPhone acceso se il video si vede QUI e sta andando (o si sta
+    /// caricando), oppure mentre si aspetta/riprova (anche con la TV: vedi `waitingText`).
+    /// Con il video su TV/auto che va regolarmente, in pausa o a lettore fermo, iOS può
+    /// bloccare lo schermo come al solito.
     private func updateScreenWake() {
+        let status = player.timeControlStatus
         let playingHere = player.currentItem != nil
             && !player.isExternalPlaybackActive
-            && player.timeControlStatus != .paused
-        ScreenWake.keepAwake(playingHere, by: wakeHolder)
+            && status != .paused
+        let waitingOnTV = player.isExternalPlaybackActive && status == .waitingToPlayAtSpecifiedRate
+        ScreenWake.keepAwake(playingHere || waitingOnTV || waitingText != nil, by: wakeHolder)
     }
 
     deinit {
@@ -201,41 +261,142 @@ final class AirPlayPlaybackModel: ObservableObject {
         return s.isFinite ? s : 0
     }
 
-    func play(_ url: URL, startSeconds: Double) {
+    private func configureSession() {
         let session = AVAudioSession.sharedInstance()
         try? session.setCategory(.playback, mode: .moviePlayback, policy: .longFormVideo)
         try? session.setActive(true)
-        retryTask?.cancel(); retryTask = nil
-        firstAttemptAt = Date()
-        attempt = 0
-        load(url, startSeconds: startSeconds)
-        AirPlayPlaybackModel.active = self
     }
 
+    func play(_ url: URL, startSeconds: Double) {
+        configureSession()
+        removeRouteObserver()
+        pending = nil
+        awaitingRoute = false
+        retryTask?.cancel(); retryTask = nil
+        failureSeriesStart = nil
+        attempt = 0
+        serverBusy = false
+        diagnostic = nil
+        currentURL = url
+        currentStart = startSeconds
+        AirPlayPlaybackModel.active = self
+        observeInterruptions()
+        startWatchdog()
+        load(url, startSeconds: startSeconds)
+    }
+
+    // MARK: AirPlay: il flusso parte direttamente sulla TV
+
+    private var pending: (url: URL, start: Double)?
+    private var routeObserver: NSObjectProtocol?
+
+    /// È già scelta una destinazione esterna (TV AirPlay, auto).
+    static var externalRouteActive: Bool {
+        AVAudioSession.sharedInstance().currentRoute.outputs.contains {
+            $0.portType == .airPlay || $0.portType == .carAudio
+        }
+    }
+
+    /// AirPlay: se la TV è già scelta il flusso parte subito; altrimenti si aspetta che
+    /// l'utente la scelga. Così l'iPhone non apre il flusso per conto suo: con una sola
+    /// connessione la TV riceverebbe 403 finché il server non libera quella dell'iPhone
+    /// (fino a ~40 s), e intanto il server libera anche quella di VLC appena chiuso.
+    func playWhenRouted(_ url: URL, startSeconds: Double) {
+        configureSession()          // così il pulsante AirPlay propone le TV (video)
+        AirPlayPlaybackModel.active = self
+        if Self.externalRouteActive {
+            play(url, startSeconds: startSeconds)
+            return
+        }
+        pending = (url, startSeconds)
+        awaitingRoute = true
+        if routeObserver == nil {
+            routeObserver = NotificationCenter.default.addObserver(
+                forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in self?.routeChanged() }
+            }
+        }
+    }
+
+    private func routeChanged() {
+        guard awaitingRoute, let p = pending, Self.externalRouteActive else { return }
+        startPending(p)
+    }
+
+    /// Pulsante "Guarda sull'iPhone".
+    func startPendingHere() {
+        if let p = pending { startPending(p) }
+    }
+
+    private func startPending(_ p: (url: URL, start: Double)) {
+        awaitingRoute = false
+        pending = nil
+        play(p.url, startSeconds: p.start)
+    }
+
+    private func removeRouteObserver() {
+        if let o = routeObserver {
+            NotificationCenter.default.removeObserver(o)
+            routeObserver = nil
+        }
+    }
+
+    // MARK: tentativi (connessione unica occupata, flusso fermo)
+
     /// Molti abbonamenti ammettono UNA sola connessione, e il server la considera
-    /// occupata ancora per 10–40 s dopo che VLC ha chiuso il flusso: nel frattempo
-    /// risponde 403 ("Non hai privilegi di accesso"). Invece di mostrare subito
+    /// occupata ancora per 10–40 s dopo che VLC (o la TV) ha chiuso il flusso: nel
+    /// frattempo risponde 403 ("Non hai privilegi di accesso"). Invece di mostrare subito
     /// l'errore si riprova da soli finché il server non libera la connessione.
-    private let retryWindow: TimeInterval = 90
-    private let retryDelay: TimeInterval = 4
-    private var firstAttemptAt = Date()
+    /// La finestra si conta dall'inizio della serie di errori in corso (non dall'apertura):
+    /// un intoppo dopo un'ora di visione ha di nuovo 120 s per risolversi.
+    private let retryWindow: TimeInterval = 120
+    private var failureSeriesStart: Date?
     private var attempt = 0
     private var retryTask: Task<Void, Never>?
-    /// Testo mostrato mentre si aspetta che il server liberi la connessione.
-    @Published var waitingText: String?
+    private var currentURL: URL?
+    /// Punto da cui ripartire (film: aggiornato al punto raggiunto; diretta: 0).
+    private var currentStart: Double = 0
 
     private func load(_ url: URL, startSeconds: Double) {
         attempt += 1
+        waitingSince = nil
+        clearItemObservers()
         let item = AVPlayerItem(url: url)
-        observations.append(item.observe(\.status, options: [.new]) { [weak self] it, _ in
-            let failed = it.status == .failed
-            let ready = it.status == .readyToPlay
-            let msg = it.error?.localizedDescription ?? ""
+        itemStatusObservation = item.observe(\.status, options: [.new]) { [weak self] it, _ in
+            let status = it.status
             Task { @MainActor in
                 guard let self, self.player.currentItem === it else { return }
-                if ready { self.waitingText = nil; return }
-                guard failed else { return }
-                self.handleFailure(url, startSeconds: startSeconds, message: msg)
+                switch status {
+                case .readyToPlay:
+                    if self.retryTask == nil, self.waitingText != nil { self.waitingText = nil }
+                case .failed:
+                    self.handleFailure(message: it.error?.localizedDescription ?? "", item: it)
+                default:
+                    break
+                }
+            }
+        }
+        let nc = NotificationCenter.default
+        // Flusso interrotto a metà (403 sui segmenti, rete della TV): spesso l'item non
+        // passa a .failed, arriva solo questa notifica.
+        itemObservers.append(nc.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime,
+                                            object: item, queue: .main) { [weak self] n in
+            let err = n.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
+            let msg = err?.localizedDescription ?? "Riproduzione interrotta"
+            guard let it = n.object as? AVPlayerItem else { return }
+            Task { @MainActor in
+                guard let self, self.player.currentItem === it else { return }
+                self.handleFailure(message: msg, item: it)
+            }
+        })
+        // Diagnostica: codice HTTP di ogni errore di rete (403 = connessione occupata).
+        itemObservers.append(nc.addObserver(forName: .AVPlayerItemNewErrorLogEntry,
+                                            object: item, queue: .main) { [weak self] n in
+            guard let it = n.object as? AVPlayerItem else { return }
+            Task { @MainActor in
+                guard let self, self.player.currentItem === it else { return }
+                self.noteErrorLog(of: it)
             }
         })
         player.replaceCurrentItem(with: item)
@@ -246,31 +407,214 @@ final class AirPlayPlaybackModel: ObservableObject {
         player.play()
     }
 
-    private func handleFailure(_ url: URL, startSeconds: Double, message: String) {
-        // File locali: inutile riprovare.
-        let canRetry = !url.isFileURL && Date().timeIntervalSince(firstAttemptAt) < retryWindow
+    private func clearItemObservers() {
+        itemStatusObservation = nil
+        itemObservers.forEach { NotificationCenter.default.removeObserver($0) }
+        itemObservers.removeAll()
+    }
+
+    /// Il flusso suona davvero: la serie di errori è finita.
+    private func playbackStarted() {
+        retryTask?.cancel(); retryTask = nil
+        failureSeriesStart = nil
+        attempt = 0
+        waitingSince = nil
+        if waitingText != nil { waitingText = nil }
+        if serverBusy { serverBusy = false }
+        if diagnostic != nil { diagnostic = nil }
+    }
+
+    /// Codice HTTP dell'ultimo errore dell'item (dal registro degli errori o, per il 403,
+    /// dall'errore di CoreMedia -12660).
+    private static func httpStatus(of it: AVPlayerItem) -> Int? {
+        if let e = it.errorLog()?.events.last, e.errorStatusCode >= 400, e.errorStatusCode < 600 {
+            return e.errorStatusCode
+        }
+        if let ns = it.error as NSError? {
+            let underlying = ns.userInfo[NSUnderlyingErrorKey] as? NSError
+            for err in [underlying, ns].compactMap({ $0 }) where err.domain == "CoreMediaErrorDomain" && err.code == -12660 {
+                return 403
+            }
+        }
+        return nil
+    }
+
+    private func noteErrorLog(of it: AVPlayerItem) {
+        guard let e = it.errorLog()?.events.last else { return }
+        let code = e.errorStatusCode
+        let what = (code >= 400 && code < 600) ? "HTTP \(code)" : "\(e.errorDomain) \(code)"
+        let comment = e.errorComment ?? ""
+        diagnosticLine(what + (comment.isEmpty ? "" : " · \(comment)"))
+    }
+
+    private func diagnosticLine(_ what: String) {
+        var s = "Ultimo errore: \(what) · tentativo \(attempt)"
+        if let start = failureSeriesStart {
+            s += " · \(Int(Date().timeIntervalSince(start))) s"
+        }
+        diagnostic = s
+    }
+
+    private func handleFailure(message: String, item: AVPlayerItem?) {
+        guard let url = currentURL, errorText == nil else { return }
+        // Un tentativo è già in programma: altri avvisi dello stesso item non contano.
+        guard retryTask == nil else { return }
+        let status = item.flatMap { Self.httpStatus(of: $0) }
+        let formatError: Bool = {
+            guard let code = (item?.error as? AVError)?.code else { return false }
+            return code == .fileFormatNotRecognized || code == .decoderNotFound
+        }()
+        let notFound = status == 400 || status == 404 || status == 410
+        let start = failureSeriesStart ?? Date()
+        failureSeriesStart = start
+        if let s = status {
+            diagnosticLine("HTTP \(s)" + (message.isEmpty ? "" : " · \(message)"))
+        } else if !message.isEmpty {
+            diagnosticLine(message)
+        }
+        // File locali, flusso inesistente o formato non supportato: inutile riprovare.
+        let canRetry = !url.isFileURL && !notFound && !formatError
+            && Date().timeIntervalSince(start) < retryWindow
         guard canRetry else {
             waitingText = nil
-            errorText = "Questo flusso non è compatibile con il lettore di sistema (AirPlay e Picture in Picture: serve HLS o MP4), oppure il server non ha liberato la connessione. Usa il lettore normale sull'iPhone.\n\(message)"
+            serverBusy = false
+            var t: String
+            if notFound {
+                t = "Il server non trova questo flusso (HTTP \(status ?? 404))."
+            } else if formatError {
+                t = "Questo flusso non è compatibile con il lettore di sistema (AirPlay e Picture in Picture: serve HLS o MP4). Usa il lettore normale sull'iPhone."
+            } else {
+                t = "Il server non ha liberato la connessione in tempo (l'abbonamento può ammetterne una sola), oppure il flusso non è compatibile con il lettore di sistema (serve HLS o MP4). Chiudi altri dispositivi o trasmissioni e riprova, o usa il lettore normale sull'iPhone."
+            }
+            if !message.isEmpty { t += "\n\(message)" }
+            if let d = diagnostic { t += "\n\(d)" }
+            errorText = t
             return
         }
-        waitingText = "Attendo che il server liberi la connessione… (tentativo \(attempt + 1))"
-        retryTask?.cancel()
+        let single = AppState.current?.userInfo?.maxConnections == 1
+        let busy = [403, 429, 458, 503, 509].contains(status ?? 0) || (status == nil && single)
+        serverBusy = busy
+        let n = attempt + 1
+        waitingText = busy ? "Attendo che il server liberi la connessione… (tentativo \(n))"
+                           : "Il flusso si è fermato: riaggancio… (tentativo \(n))"
+        // Film: si riparte dal punto raggiunto. Diretta (durata indefinita): dal bordo live.
+        let liveItem = player.currentItem?.duration.isIndefinite ?? true
+        let pos = currentSeconds
+        if !liveItem && pos > 5 { currentStart = pos }
+        let resume = currentStart
+        // Il server impiega 10–40 s a liberare la connessione: inutile insistere ogni 4 s.
+        let delay: UInt64 = attempt <= 1 ? 8_000_000_000 : 12_000_000_000
         retryTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64((self?.retryDelay ?? 4) * 1_000_000_000))
+            try? await Task.sleep(nanoseconds: delay)
             guard let self, !Task.isCancelled, AirPlayPlaybackModel.active === self else { return }
-            self.load(url, startSeconds: startSeconds)
+            self.retryTask = nil
+            self.load(url, startSeconds: resume)
         }
+    }
+
+    // MARK: sorveglianza degli stalli
+
+    /// Una diretta che perde playlist o segmenti spesso NON va in errore: il lettore resta
+    /// "in attesa" all'infinito e sulla TV l'immagine resta ferma. Dopo 25 s di attesa
+    /// continua si ricarica il flusso.
+    private var watchdog: Timer?
+    private var waitingSince: Date?
+
+    private func startWatchdog() {
+        guard watchdog == nil else { return }
+        let t = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.watchdogTick() }
+        }
+        RunLoop.main.add(t, forMode: .common)
+        watchdog = t
+    }
+
+    private func stopWatchdog() {
+        watchdog?.invalidate()
+        watchdog = nil
+        waitingSince = nil
+    }
+
+    private func watchdogTick() {
+        guard player.currentItem != nil, retryTask == nil, errorText == nil,
+              player.timeControlStatus == .waitingToPlayAtSpecifiedRate else {
+            waitingSince = nil
+            return
+        }
+        let since = waitingSince ?? Date()
+        waitingSince = since
+        guard Date().timeIntervalSince(since) > 25 else { return }
+        waitingSince = nil
+        handleFailure(message: "Flusso fermo da 25 s", item: player.currentItem)
+    }
+
+    // MARK: tempo in background durante i tentativi
+
+    private var bgTask: UIBackgroundTaskIdentifier = .invalid
+
+    private func holdBackground(_ on: Bool) {
+        if on, bgTask == .invalid {
+            bgTask = UIApplication.shared.beginBackgroundTask(withName: "airplay-riprova") { [weak self] in
+                Task { @MainActor in self?.holdBackground(false) }
+            }
+        } else if !on, bgTask != .invalid {
+            UIApplication.shared.endBackgroundTask(bgTask)
+            bgTask = .invalid
+        }
+    }
+
+    // MARK: interruzioni (chiamate, Siri, sveglie)
+
+    private var interruptionObserver: NSObjectProtocol?
+
+    /// Finita una chiamata (o Siri) la trasmissione riprende da sola: altrimenti la TV
+    /// resterebbe in pausa, e a iPhone bloccato sembrerebbe un altro blocco.
+    private func observeInterruptions() {
+        guard interruptionObserver == nil else { return }
+        interruptionObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification, object: nil, queue: .main
+        ) { [weak self] n in
+            guard let raw = n.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  AVAudioSession.InterruptionType(rawValue: raw) == .ended else { return }
+            let optRaw = n.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+            let resume = AVAudioSession.InterruptionOptions(rawValue: optRaw).contains(.shouldResume)
+            Task { @MainActor in self?.interruptionEnded(shouldResume: resume) }
+        }
+    }
+
+    private func interruptionEnded(shouldResume: Bool) {
+        guard let item = player.currentItem, errorText == nil,
+              shouldResume || player.isExternalPlaybackActive else { return }
+        try? AVAudioSession.sharedInstance().setActive(true)
+        // Diretta: dopo una pausa lunga si torna al bordo live.
+        if item.duration.isIndefinite, let r = item.seekableTimeRanges.last?.timeRangeValue {
+            player.seek(to: r.end)
+        }
+        player.play()
     }
 
     func stop() {
         retryTask?.cancel(); retryTask = nil
+        stopWatchdog()
+        removeRouteObserver()
+        pending = nil
+        awaitingRoute = false
+        if let o = interruptionObserver {
+            NotificationCenter.default.removeObserver(o)
+            interruptionObserver = nil
+        }
+        clearItemObservers()
+        failureSeriesStart = nil
+        currentURL = nil
         waitingText = nil
+        serverBusy = false
+        diagnostic = nil
         player.pause()
         player.replaceCurrentItem(with: nil)
         if let t = timeObserver { player.removeTimeObserver(t); timeObserver = nil }
         onUpdate = nil
         if AirPlayPlaybackModel.active === self { AirPlayPlaybackModel.active = nil }
+        holdBackground(false)
         ScreenWake.keepAwake(false, by: wakeHolder)
     }
 
@@ -343,6 +687,8 @@ struct PiPPlayerView: View {
     @State private var showControls = true
     @State private var hideTask: Task<Void, Never>?
     @State private var closed = false
+    /// Il PiP è partito almeno una volta: dopo, se l'utente lo chiude, non si riapre da solo.
+    @State private var pipStartedOnce = false
 
     static var isSupported: Bool { AVPictureInPictureController.isPictureInPictureSupported() }
 
@@ -404,6 +750,14 @@ struct PiPPlayerView: View {
             registerNowPlaying()
             pip.requestStart()
             scheduleHide()
+        }
+        // Con una sola connessione il flusso parte dopo 10–40 s, quando la richiesta di
+        // avvio del PiP ha già rinunciato: la si ripete appena il flusso è pronto.
+        .onChange(of: model.waitingText) { w in
+            if w == nil, !closed, !pip.active, !pipStartedOnce { pip.requestStart() }
+        }
+        .onChange(of: pip.active) { a in
+            if a { pipStartedOnce = true }
         }
         .onDisappear {
             // Il blocco schermo e "In riproduzione" li gestisce PlayerView: qui VLC sta già ripartendo.

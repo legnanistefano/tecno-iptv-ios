@@ -60,10 +60,26 @@ final class MultiViewModel: ObservableObject {
 
     var selectedTile: MultiViewTile? { tiles.first { $0.id == selectedID } }
 
-    /// L'abbonamento ammette UNA sola connessione: è dal vivo solo il riquadro
-    /// selezionato (gli altri riceverebbero 403 e martellerebbero il server).
-    /// Toccando un altro riquadro il flusso passa a quello.
-    var singleConnection: Bool { app?.userInfo?.maxConnections == 1 }
+    /// "Un riquadro alla volta" (scelta dell'utente, spenta di base): è dal vivo solo il
+    /// riquadro selezionato, toccandone un altro il flusso passa a quello. Serve con gli
+    /// abbonamenti che tengono una sola connessione per volta (gli altri riquadri
+    /// resterebbero su "Riconnessione…"). Di base tutti i riquadri sono dal vivo, come prima.
+    var singleConnection: Bool { UserDefaults.standard.bool(forKey: Self.oneAtATimeKey) }
+    static let oneAtATimeKey = "multiViewOneAtATime"
+
+    /// Attiva/disattiva "Un riquadro alla volta" mentre il multischermo è aperto.
+    func setOneAtATime(_ on: Bool) {
+        guard on != singleConnection else { return }
+        objectWillChange.send()
+        UserDefaults.standard.set(on, forKey: Self.oneAtATimeKey)
+        guard running, !backgrounded else { return }
+        if on {
+            for t in tiles where t.id != selectedID { stopTile(t) }
+            if let t = selectedTile, !t.vlc.isRunning { start(t, delaySteps: 0) }
+        } else {
+            for (i, t) in tiles.filter({ !$0.vlc.isRunning }).enumerated() { start(t, delaySteps: i) }
+        }
+    }
 
     /// Indirizzo del primo riquadro (per il controllo VPN prima di partire).
     var firstURL: URL? {

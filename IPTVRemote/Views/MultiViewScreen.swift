@@ -99,10 +99,10 @@ struct MultiViewScreen: View {
             }
         }
         .sheet(isPresented: $showTVHelp) { MultiViewTVHelp() }
-        .alert("Una sola connessione", isPresented: $showSingleNotice) {
+        .alert("Un riquadro alla volta", isPresented: $showSingleNotice) {
             Button("OK", role: .cancel) {}
         } message: {
-            Text("Il tuo abbonamento ammette una sola connessione: un riquadro alla volta è dal vivo: tocca un riquadro per passare a quel canale (il server impiega qualche secondo a liberare la connessione). Per vedere più canali insieme serve un abbonamento con più connessioni.")
+            Text("Ora è dal vivo solo il riquadro selezionato: tocca un riquadro per passare a quel canale (il server impiega qualche secondo a liberare la connessione). Usalo se alcuni riquadri restano su «Riconnessione…». Tocca di nuovo il pulsante per tornare a tutti i riquadri dal vivo.")
         }
         .sheet(item: $pickerTile) { tile in
             MultiViewChannelPicker(
@@ -242,6 +242,13 @@ struct MultiViewScreen: View {
                 barButton("arrow.up.left.and.arrow.down.right", label: "Schermo intero") {
                     if let t = model.selectedTile { openFullScreen(t) }
                 }
+                barButton(model.singleConnection ? "1.square.fill" : "1.square",
+                          label: model.singleConnection ? "Tutti i riquadri dal vivo" : "Un riquadro alla volta") {
+                    let on = !model.singleConnection
+                    model.setOneAtATime(on)
+                    if on { showSingleNotice = true }
+                    revealControls()
+                }
                 barButton("tv", label: "Guarda sulla TV") { showTVHelp = true }
             }
             .foregroundStyle(.white)
@@ -297,10 +304,6 @@ struct MultiViewScreen: View {
         model.setup(app: app,
                     layout: MultiViewLayout(rawValue: savedLayout) ?? .quad,
                     candidates: initialCandidates())
-        if model.singleConnection && !UserDefaults.standard.bool(forKey: "multiViewSingleNoticeShown") {
-            UserDefaults.standard.set(true, forKey: "multiViewSingleNoticeShown")
-            showSingleNotice = true
-        }
         guard let first = model.firstURL else { return }
         // Controllo VPN prima di aprire i flussi.
         let vpn = VPNMonitor.shared

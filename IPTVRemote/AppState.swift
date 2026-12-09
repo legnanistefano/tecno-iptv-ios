@@ -220,10 +220,9 @@ final class AppState: ObservableObject {
     ///   comunque la versione .m3u8 (vedi AirPlayPlayerView.compatibleURL).
     private func applyConnectionLimit(isM3U: Bool) {
         DownloadManager.shared.setServerConnectionLimit(userInfo?.maxConnections)
-        if !isM3U, userInfo?.maxConnections == 1,
-           defaults.string(forKey: "liveFormat") == nil, preferredFormat != .ts {
-            preferredFormat = .ts
-        }
+        // Niente passaggio automatico al .ts con una sola connessione: con HLS (.m3u8) i
+        // riquadri del multischermo riescono ad alternarsi sull'unica connessione, con il
+        // .ts no (ogni riquadro tiene una connessione fissa e il server la chiude).
     }
 
     private func rebuildClient() {
@@ -906,6 +905,14 @@ final class AppState: ObservableObject {
         if parentalEnabled && pinHash == nil { parentalEnabled = false }
         if let d = Keychain.load(key: "xtream.accounts"),
            let list = try? JSONDecoder().decode([XtreamAccount].self, from: d) { savedAccounts = list }
+        // Una versione di prova passava da sola al .ts con gli abbonamenti a una
+        // connessione: si torna una volta sola all'HLS (il multischermo smetteva di andare).
+        if !defaults.bool(forKey: "liveFormatAutoTSReverted") {
+            defaults.set(true, forKey: "liveFormatAutoTSReverted")
+            if defaults.string(forKey: "liveFormat") == XtreamStreamFormat.ts.rawValue {
+                defaults.removeObject(forKey: "liveFormat")
+            }
+        }
         if let f = defaults.string(forKey: "liveFormat"), let fmt = XtreamStreamFormat(rawValue: f) {
             preferredFormat = fmt
         }

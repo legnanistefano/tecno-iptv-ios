@@ -37,6 +37,8 @@ struct MultiViewScreen: View {
     @State private var fullOpenTask: Task<Void, Never>?
     /// L'interfaccia era già orizzontale all'apertura: alla chiusura non forzare il verticale.
     @State private var wasLandscape = false
+    /// Istruzioni per vedere il multischermo sulla TV (duplicazione dello schermo).
+    @State private var showTVHelp = false
     /// Chiave del multischermo in ScreenWake (blocco automatico dello schermo).
     @State private var screenWakeKey = "multiview-" + UUID().uuidString
 
@@ -91,6 +93,7 @@ struct MultiViewScreen: View {
             default: break
             }
         }
+        .sheet(isPresented: $showTVHelp) { MultiViewTVHelp() }
         .sheet(item: $pickerTile) { tile in
             MultiViewChannelPicker(
                 channels: channels,
@@ -225,6 +228,7 @@ struct MultiViewScreen: View {
                 barButton("arrow.up.left.and.arrow.down.right", label: "Schermo intero") {
                     if let t = model.selectedTile { openFullScreen(t) }
                 }
+                barButton("tv", label: "Guarda sulla TV") { showTVHelp = true }
             }
             .foregroundStyle(.white)
             .padding(.horizontal, 8)
@@ -535,6 +539,47 @@ struct MultiViewTileStatus: View {
             ProgressView()
                 .tint(.white)
                 .allowsHitTesting(false)
+        }
+    }
+}
+
+
+/// Multischermo sulla TV: AirPlay "video" manda alla TV un solo flusso alla volta,
+/// quindi per vedere più canali si usa la duplicazione dello schermo (la TV mostra
+/// lo schermo dell'iPhone, già in orizzontale e senza pulsanti dopo pochi secondi).
+struct MultiViewTVHelp: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var mirroring = UIScreen.main.isCaptured
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    Label(mirroring ? "Duplicazione attiva: la TV mostra il multischermo"
+                                    : "Duplicazione non attiva",
+                          systemImage: mirroring ? "checkmark.circle.fill" : "rectangle.on.rectangle.slash")
+                        .foregroundStyle(mirroring ? Color.green : Color.secondary)
+                }
+                Section("Come fare") {
+                    Label("Apri il Centro di Controllo (scorri dall'angolo in alto a destra).", systemImage: "1.circle")
+                    Label("Tocca «Duplica schermo» e scegli la TV Samsung.", systemImage: "2.circle")
+                    Label("Torna qui: la griglia dei canali va a tutto schermo sulla TV e i pulsanti spariscono dopo pochi secondi.", systemImage: "3.circle")
+                    Label("L'audio è quello del riquadro selezionato: tocca un riquadro per cambiarlo.", systemImage: "speaker.wave.2")
+                }
+                Section {
+                    Text("Il pulsante AirPlay del lettore manda alla TV un solo canale: per vederne più insieme serve «Duplica schermo». L'iPhone deve restare acceso con Tecno aperta.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .navigationTitle("Multischermo sulla TV")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) { Button("Fine") { dismiss() } }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIScreen.capturedDidChangeNotification)) { _ in
+                mirroring = UIScreen.main.isCaptured
+            }
         }
     }
 }

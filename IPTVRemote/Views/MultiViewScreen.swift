@@ -102,7 +102,7 @@ struct MultiViewScreen: View {
         .alert("Una sola connessione", isPresented: $showSingleNotice) {
             Button("OK", role: .cancel) {}
         } message: {
-            Text("Il tuo abbonamento ammette una sola connessione: un riquadro alla volta è dal vivo (tocca un riquadro per passare a quello). Per vedere più canali sulla TV usa Duplica schermo.")
+            Text("Il tuo abbonamento ammette una sola connessione: un riquadro alla volta è dal vivo: tocca un riquadro per passare a quel canale (il server impiega qualche secondo a liberare la connessione). Per vedere più canali insieme serve un abbonamento con più connessioni.")
         }
         .sheet(item: $pickerTile) { tile in
             MultiViewChannelPicker(
@@ -140,6 +140,9 @@ struct MultiViewScreen: View {
                 MultiViewTileView(
                     tile: tile,
                     selected: tile.id == model.selectedID,
+                    // Una sola connessione: i riquadri non selezionati sono fermi.
+                    idle: model.singleConnection && tile.id != model.selectedID,
+                    singleConnection: model.singleConnection,
                     insets: Self.overlayInsets(for: f, in: size, safe: insets),
                     onTap: {
                         model.select(tile)
@@ -456,6 +459,9 @@ struct MultiViewScreen: View {
 struct MultiViewTileView: View {
     @ObservedObject var tile: MultiViewTile
     let selected: Bool
+    /// Riquadro fermo (abbonamento con una sola connessione): mostra "Tocca per guardare".
+    var idle: Bool = false
+    var singleConnection: Bool = false
     let insets: EdgeInsets
     let onTap: () -> Void
     let onDoubleTap: () -> Void
@@ -477,7 +483,24 @@ struct MultiViewTileView: View {
                 .onTapGesture { onTap() }
                 .onLongPressGesture(minimumDuration: 0.5) { onLongPress() }
 
-            MultiViewTileStatus(vlc: tile.vlc, noURL: tile.noURL, onRetry: onRetry)
+            if idle {
+                VStack(spacing: 6) {
+                    Image(systemName: "play.circle.fill")
+                        .font(.system(size: 30))
+                    Text(tile.channel.name)
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                    Text("Tocca per guardare")
+                        .font(.caption2)
+                        .foregroundStyle(.white.opacity(0.75))
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 8)
+                .allowsHitTesting(false)
+            } else {
+                MultiViewTileStatus(vlc: tile.vlc, noURL: tile.noURL,
+                                    singleConnection: singleConnection, onRetry: onRetry)
+            }
 
             nameBadge
                 .padding(.top, insets.top + 8)
@@ -520,6 +543,7 @@ struct MultiViewTileView: View {
 struct MultiViewTileStatus: View {
     @ObservedObject var vlc: VLCController
     let noURL: Bool
+    var singleConnection: Bool = false
     let onRetry: () -> Void
 
     var body: some View {
@@ -550,8 +574,10 @@ struct MultiViewTileStatus: View {
         } else if vlc.reconnecting {
             VStack(spacing: 6) {
                 ProgressView().tint(.white)
-                Text("Riconnessione…")
+                // Con una sola connessione il server libera quella di prima dopo 10-40 s.
+                Text(singleConnection ? "Attendo che il server liberi la connessione…" : "Riconnessione…")
                     .font(.caption2)
+                    .multilineTextAlignment(.center)
                     .foregroundStyle(.white.opacity(0.85))
             }
             .allowsHitTesting(false)
@@ -587,7 +613,7 @@ struct MultiViewTVHelp: View {
                     Label("L'audio è quello del riquadro selezionato: tocca un riquadro per cambiarlo.", systemImage: "speaker.wave.2")
                 }
                 Section {
-                    Text("Il pulsante AirPlay del lettore manda alla TV un solo canale: per vederne più insieme serve «Duplica schermo». L'iPhone deve restare acceso con Tecno aperta.")
+                    Text("Il pulsante AirPlay del lettore manda alla TV un solo canale: per vederne più insieme serve «Duplica schermo». L'iPhone deve restare acceso con Tecno aperta. Se l'abbonamento ammette una sola connessione, anche sulla TV è dal vivo un riquadro alla volta.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }

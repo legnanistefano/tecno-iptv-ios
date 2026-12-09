@@ -116,7 +116,7 @@ final class AppState: ObservableObject {
         if let data = Keychain.load(),
            let acc = try? JSONDecoder().decode(XtreamAccount.self, from: data) {
             account = acc
-            client = XtreamClient(account: acc, liveFormat: preferredFormat)
+            client = makeClient(acc)
             if !savedAccounts.contains(where: { $0.server == acc.server && $0.username == acc.username }) {
                 rememberAccount(acc)
             }
@@ -148,12 +148,13 @@ final class AppState: ObservableObject {
 
     /// Accesso (Xtream o M3U). Per le liste M3U il "login" scarica e legge la playlist.
     private func login(account acc: XtreamAccount) async {
-        let c = XtreamClient(account: acc, liveFormat: preferredFormat)
+        let c = makeClient(acc)
         // Cambio/aggiunta account da dentro l'app: se fallisce si resta su quello di prima.
         let wasLoggedIn = (phase == .loggedIn && account != nil)
         phase = .loggingIn; loginError = nil
         do {
             let resp = try await c.login()
+            rememberServerTimeZone(resp.serverInfo?.timezone, for: acc)
             account = acc; client = c; userInfo = resp.userInfo
             applyConnectionLimit(isM3U: acc.isM3U)
             if let data = try? JSONEncoder().encode(acc) { Keychain.save(data) }
@@ -183,7 +184,9 @@ final class AppState: ObservableObject {
         }
         phase = .loggingIn
         do {
-            userInfo = try await c.login().userInfo
+            let resp = try await c.login()
+            userInfo = resp.userInfo
+            if let acc = account { rememberServerTimeZone(resp.serverInfo?.timezone, for: acc) }
             applyConnectionLimit(isM3U: c.isM3U)
             phase = .loggedIn
         } catch XtreamError.notAuthenticated {
@@ -226,7 +229,19 @@ final class AppState: ObservableObject {
     private func rebuildClient() {
         guard let acc = account else { return }
         // Il formato cambia solo le URL di riproduzione: le liste restano valide.
-        client = XtreamClient(account: acc, liveFormat: preferredFormat)
+        client = makeClient(acc)
+    }
+
+    /// Client per l'account, con il fuso del server salvato all'ultimo login: un client
+    /// ricreato (cambio formato) o avviato offline non perde il fuso del catchup.
+    private func makeClient(_ acc: XtreamAccount) -> XtreamClient {
+        let tz = defaults.string(forKey: "serverTZ.\(Self.scope(for: acc))").flatMap { TimeZone(identifier: $0) }
+        return XtreamClient(account: acc, liveFormat: preferredFormat, serverTimeZone: tz)
+    }
+
+    private func rememberServerTimeZone(_ id: String?, for acc: XtreamAccount) {
+        guard let id, TimeZone(identifier: id) != nil else { return }
+        defaults.set(id, forKey: "serverTZ.\(Self.scope(for: acc))")
     }
 
     // MARK: - catalogo: memoria -> disco -> rete
@@ -291,6 +306,23 @@ final class AppState: ObservableObject {
         default:
             guard let d = catalogUpdated[kind] else { return true }
             return Date().timeIntervalSince(d) > Double(autoRefreshHours) * 3600
+        }
+    }
+
+    /// Ritorno in primo piano (l'app resta sospesa anche per giorni): le liste già
+    /// aperte e scadute secondo "Aggiornamento automatico" si aggiornano in background.
+    /// Le viste seguono `catalogUpdated`.
+    func refreshStaleLoaded() {
+        guard phase == .loggedIn, client != nil else { return }
+        if liveCache != nil, isStale(.live), inflight[.live] == nil {
+            Task { [weak self] in _ = try? await self?.live(force: true) }
+        }
+        guard !isM3U else { return }     // M3U: una sola playlist, già aggiornata con i canali
+        if vodCache != nil, isStale(.vod), inflight[.vod] == nil {
+            Task { [weak self] in _ = try? await self?.vod(force: true) }
+        }
+        if seriesCache != nil, isStale(.series), inflight[.series] == nil {
+            Task { [weak self] in _ = try? await self?.seriesCatalog(force: true) }
         }
     }
 
@@ -562,14 +594,22 @@ final class AppState: ObservableObject {
 
     // MARK: - guida TV (XMLTV)
 
+    /// Ultimo tentativo di scaricare la guida, per account (vedi `ensureEPG`).
+    private var epgLastAttempt: [String: Date] = [:]
+
     /// Scarica e indicizza la guida (una volta ogni 6 ore; prima prova la copia salvata).
     func ensureEPG(force: Bool = false) {
         // Xtream: xmltv.php del server. Liste M3U: url-tvg della playlist (se manca, niente guida).
         guard epgTask == nil, let cl = client, let dir = catalogDir,
               let xml = cl.isM3U ? m3uEPGURL : cl.xmltvURL else { return }
         if !force, !epg.isEmpty, Date().timeIntervalSince(epg.builtAt) < 6 * 3600 { return }
+        // Guida vuota o errore del server: non si riscarica tutto l'XMLTV a ogni apertura
+        // di una scheda; si riprova dopo un'ora (o a mano).
+        let scope = listScope
+        if !force, epg.isEmpty, let t = epgLastAttempt[scope], Date().timeIntervalSince(t) < 3600 { return }
         let ids = Set((liveCache?.items ?? []).compactMap { $0.epgChannelId?.lowercased() }.filter { !$0.isEmpty })
         guard !ids.isEmpty else { return }
+        epgLastAttempt[scope] = Date()
         epgLoading = true
         let file = dir.appendingPathComponent("epg.json")
         let token = UUID()
@@ -724,6 +764,10 @@ final class AppState: ObservableObject {
     /// Chiave dell'account attivo (server+utente, senza password): la stessa della cache del catalogo.
     var listScope: String {
         guard let acc = account else { return "nessuno" }
+        return Self.scope(for: acc)
+    }
+
+    static func scope(for acc: XtreamAccount) -> String {
         let raw = Data("\(acc.server.lowercased())|\(acc.username)".utf8)
         return String(SHA256.hash(data: raw).map { String(format: "%02x", $0) }.joined().prefix(16))
     }

@@ -19,15 +19,31 @@ struct SearchView: View {
     // <<< onda5-social
 
     private var q: String { query.trimmingCharacters(in: .whitespaces) }
-    private var liveHits: [XtreamLiveStream] { q.count < 2 ? [] : live.filter { $0.name.localizedCaseInsensitiveContains(q) }.prefix(50).map { $0 } }
-    private var movieHits: [XtreamVODStream] { q.count < 2 ? [] : movies.filter { $0.name.localizedCaseInsensitiveContains(q) }.prefix(50).map { $0 } }
-    private var seriesHits: [XtreamSeries] { q.count < 2 ? [] : series.filter { $0.name.localizedCaseInsensitiveContains(q) }.prefix(50).map { $0 } }
+    // Risultati calcolati una volta per testo (con una breve attesa mentre si scrive)
+    // fuori dal thread principale: prima ogni lettera scorreva i cataloghi più volte.
+    @State private var liveHits: [XtreamLiveStream] = []
+    @State private var movieHits: [XtreamVODStream] = []
+    @State private var seriesHits: [XtreamSeries] = []
+    /// Testo a cui si riferiscono i risultati mostrati (niente "Nessun risultato" a calcolo in corso).
+    @State private var hitsQuery = ""
+    /// Nessuna delle tre liste è disponibile (offline senza copie sul telefono).
+    @State private var loadFailed = false
+
+    /// Cresce a ogni nuova preparazione delle liste (filtri genitori/categorie compresi).
+    @State private var dataVersion = 0
+
+    private var searchKey: String { "\(q)|\(dataVersion)|\(ready)" }
 
     var body: some View {
         NavigationStack {
             Group {
                 if !ready {
-                    StatusView(message: "Preparo la ricerca…")
+                    StatusView(message: "Preparo la ricerca…", loading: true)
+                } else if loadFailed {
+                    StatusView(message: "Liste non disponibili. Controlla la connessione.", isError: true) {
+                        loadFailed = false
+                        Task { await prepare(force: true) }
+                    }
                 } else if q.count < 2 {
                     StatusView(message: "Scrivi almeno 2 lettere per cercare fra canali, film e serie.")
                 } else {
@@ -75,7 +91,11 @@ struct SearchView: View {
                             }
                         }
                         if liveHits.isEmpty && movieHits.isEmpty && seriesHits.isEmpty {
-                            Text("Nessun risultato.").foregroundStyle(.secondary)
+                            if hitsQuery == q {
+                                Text("Nessun risultato.").foregroundStyle(.secondary)
+                            } else {
+                                HStack { Spacer(); ProgressView(); Spacer() }
+                            }
                         }
                     }
                     .listStyle(.plain)
@@ -86,6 +106,7 @@ struct SearchView: View {
             .settingsToolbar()
         }
         .task { await prepare() }
+        .task(id: searchKey) { await computeHits() }
         // "Cerca in Tecno" (Siri) e tecno://cerca?q=…: scrive il testo nella ricerca.
         .onReceive(app.$pendingSearch) { text in
             guard let text else { return }
@@ -125,22 +146,50 @@ struct SearchView: View {
         launch = LiveLaunch(url: url, channels: list, index: i, player: lent)
     }
 
+    private func computeHits() async {
+        let qq = q
+        guard ready, qq.count >= 2 else {
+            liveHits = []; movieHits = []; seriesHits = []; hitsQuery = qq
+            return
+        }
+        // Breve attesa: mentre si scrive si cerca solo l'ultimo testo.
+        if hitsQuery != qq {
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard !Task.isCancelled else { return }
+        }
+        let l = live, m = movies, s = series
+        let r = await Task.detached(priority: .userInitiated) { () -> ([XtreamLiveStream], [XtreamVODStream], [XtreamSeries]) in
+            (Array(l.lazy.filter { $0.name.localizedCaseInsensitiveContains(qq) }.prefix(50)),
+             Array(m.lazy.filter { $0.name.localizedCaseInsensitiveContains(qq) }.prefix(50)),
+             Array(s.lazy.filter { $0.name.localizedCaseInsensitiveContains(qq) }.prefix(50)))
+        }.value
+        guard !Task.isCancelled else { return }
+        liveHits = r.0; movieHits = r.1; seriesHits = r.2
+        hitsQuery = qq
+    }
+
     private func prepare(force: Bool = false) async {
         guard force || !ready else { return }
         // Usa le cache già caricate dalle altre schede (o le popola ora).
         // Con il controllo genitori attivo, le categorie per adulti non compaiono nei risultati;
         // lo stesso per le categorie nascoste a mano.
+        var any = false
         if let l = try? await app.live() {
+            any = true
             let h = app.excludedCategoryIDs(l.cats, kind: .live); live = l.items.filter { !h.contains($0.categoryId ?? "") }
             // onda5-social: niente anteprima per le categorie per adulti col controllo genitori attivo.
             noPreviewCats = app.parentalEnabled ? Set(l.cats.filter { app.isAdultCategory($0) }.map { $0.id }) : []
         }
         if let m = try? await app.vod() {
+            any = true
             let h = app.excludedCategoryIDs(m.cats, kind: .vod); movies = m.items.filter { !h.contains($0.categoryId ?? "") }
         }
         if let s = try? await app.seriesCatalog() {
+            any = true
             let h = app.excludedCategoryIDs(s.cats, kind: .series); series = s.items.filter { !h.contains($0.categoryId ?? "") }
         }
+        loadFailed = !any
+        dataVersion += 1
         ready = true
     }
 }

@@ -78,16 +78,18 @@ struct LiveTVView: View {
         NavigationStack {
             Group {
                 switch state {
-                case .loading, .idle: StatusView(message: "Carico i canali…")
+                case .loading, .idle: StatusView(message: "Carico i canali…", loading: true)
                 case .failed(let m): StatusView(message: m, isError: true) { Task { await load(force: true) } }
                 case .loaded:
+                    // Filtro e ordinamento calcolati una volta per aggiornamento della vista.
+                    let list = filtered
                     VStack(spacing: 0) {
                         HStack {
                             CategoryChips(categories: visibleCats, selected: $selectedCat)
                             FavFilterButton(on: $onlyFav)
                         }
-                        CatalogStatusLine(kind: .live, count: filtered.count, noun: "canali")
-                        channelList
+                        CatalogStatusLine(kind: .live, count: list.count, noun: "canali")
+                        channelList(list)
                     }
                 }
             }
@@ -98,13 +100,11 @@ struct LiveTVView: View {
                     Button { showMultiView = true } label: {
                         Image(systemName: "rectangle.split.2x2")
                     }
-                    .disabled(allVisible.isEmpty)
+                    .disabled(items.isEmpty)
                     .accessibilityLabel("Multischermo")
-                    NavigationLink {
-                        GuideView(channels: filtered) { ch in play(ch) }
-                            .onAppear { guideOpen = true }
-                            .onDisappear { guideOpen = false }
-                    } label: {
+                    // La guida si costruisce solo all'apertura (navigationDestination qui sotto),
+                    // non a ogni aggiornamento della lista.
+                    Button { guideFromLink = true } label: {
                         Image(systemName: "list.bullet.rectangle")
                     }
                     .accessibilityLabel("Guida TV")
@@ -138,7 +138,7 @@ struct LiveTVView: View {
         .onChange(of: app.catalogUpdated[.live]) { _ in
             if case .loaded = state { Task { await load() } }
         }
-        .onReceive(Timer.publish(every: 60, on: .main, in: .common).autoconnect()) { now = $0 }
+        .onReceive(Self.minuteTick) { now = $0 }
         .onChange(of: hidden) { h in if let c = selectedCat, h.contains(c) { selectedCat = nil } }
         // Tocco su un promemoria: apri quel canale (anche se la lista non è ancora caricata).
         .onReceive(app.$pendingLiveStreamID) { id in
@@ -157,7 +157,10 @@ struct LiveTVView: View {
         }
     }
 
-    private var channelList: some View {
+    /// Un solo timer condiviso (creato nel body ripartirebbe a ogni aggiornamento).
+    private static let minuteTick = Timer.publish(every: 60, on: .main, in: .common).autoconnect()
+
+    private func channelList(_ list: [XtreamLiveStream]) -> some View {
         List {
             if showRecents && !recentChannels.isEmpty {
                 Section {
@@ -166,21 +169,28 @@ struct LiveTVView: View {
                     Text("Visti di recente")
                 }
                 Section {
-                    channelRows
+                    channelRows(list)
                 } header: {
                     Text("Tutti i canali")
                 }
             } else {
-                channelRows
+                channelRows(list)
             }
         }
         .listStyle(.plain)
         .refreshable { await load(force: true) }
+        .overlay {
+            if list.isEmpty {
+                StatusView(message: onlyFav
+                           ? "Nessun preferito qui.\nTieni premuto un canale e scegli «Aggiungi ai preferiti»."
+                           : (search.isEmpty ? "Nessun canale in questa categoria." : "Nessun risultato per «\(search)»."))
+            }
+        }
     }
 
-    private var channelRows: some View {
+    private func channelRows(_ list: [XtreamLiveStream]) -> some View {
         let noPreview = noPreviewCats      // onda5-social
-        return ForEach(filtered) { ch in
+        return ForEach(list) { ch in
             row(ch)
                 .contentShape(Rectangle())
                 .onTapGesture { play(ch) }      // tocco = parte subito
@@ -360,6 +370,8 @@ struct FavFilterButton: View {
                 .contentShape(Rectangle())
         }
         .padding(.trailing, 4)
+        .accessibilityLabel("Solo preferiti")
+        .accessibilityAddTraits(on ? AccessibilityTraits.isSelected : [])
     }
 }
 

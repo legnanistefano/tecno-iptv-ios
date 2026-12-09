@@ -98,12 +98,21 @@ public actor XtreamClient {
     /// Vero se l'account è una lista M3U (niente player_api.php).
     public nonisolated var isM3U: Bool { account.isM3U }
 
+    /// `serverTimeZone`: fuso già noto da un login precedente (salvato dall'app), così
+    /// il catchup è giusto anche con un client ricreato senza login o avviato offline.
     public init(account: XtreamAccount,
                 liveFormat: XtreamStreamFormat = .m3u8,
-                session: URLSession = .shared) {
+                session: URLSession = .shared,
+                serverTimeZone: TimeZone? = nil) {
         self.account = account
         self.liveFormat = liveFormat
         self.session = session
+        self.serverTimeZone = serverTimeZone
+    }
+
+    /// Imposta il fuso del server conosciuto (nil = lascia quello attuale).
+    public func setServerTimeZone(_ tz: TimeZone?) {
+        if let tz { serverTimeZone = tz }
     }
 
     // MARK: - URL di base
@@ -136,7 +145,11 @@ public actor XtreamClient {
         if isM3U { return try await m3uRawData(action: action) }
         guard let url = apiURL(action, params) else { throw XtreamError.badURL }
         let data: Data, response: URLResponse
-        do { (data, response) = try await session.data(from: url) }
+        // Timeout proprio (URLSession.shared aspetterebbe 60 s): il login/stato risponde
+        // in fretta o non risponde; le liste complete possono essere grandi.
+        var req = URLRequest(url: url)
+        req.timeoutInterval = action.isEmpty ? 15 : 45
+        do { (data, response) = try await session.data(for: req) }
         catch { throw XtreamError.transport(error) }
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             throw XtreamError.http(http.statusCode)

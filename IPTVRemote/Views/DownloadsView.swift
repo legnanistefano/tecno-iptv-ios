@@ -180,6 +180,7 @@ private struct StorageHeader: View {
         var parts: [String] = []
         if active > 0 { parts.append("\(active) in corso") }
         if queued > 0 { parts.append("\(queued) in coda") }
+        if queued > 0 && downloads.heldByPlayback { parts.append("in pausa durante la visione (una sola connessione)") }
         if downloads.waitingForWiFi { parts.append("in attesa del Wi-Fi") }
         else if downloads.wifiOnly { parts.append("solo Wi-Fi") }
         return parts.joined(separator: " · ")
@@ -295,7 +296,9 @@ private struct DownloadRow: View {
         case .paused:
             Text(pausedText).font(.caption).foregroundStyle(.secondary).lineLimit(1)
         case .queued:
-            Text(downloads.waitingForWiFi ? "In coda · in attesa del Wi-Fi" : "In coda…")
+            Text(downloads.waitingForWiFi ? "In coda · in attesa del Wi-Fi"
+                 : downloads.heldByPlayback ? "In coda · parte quando chiudi il lettore (una sola connessione)"
+                 : (item.errorMessage ?? "In coda…"))
                 .font(.caption).foregroundStyle(.secondary)
         case .failed:
             Text(item.errorMessage ?? "Errore").font(.caption).foregroundStyle(.orange).lineLimit(2)

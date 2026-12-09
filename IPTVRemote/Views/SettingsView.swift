@@ -9,23 +9,33 @@ struct SettingsView: View {
     @State private var info: XtreamUserInfo?
     @State private var loading = false
     @State private var confirmLogout = false
+    /// Dati dell'abbonamento: quelli appena letti, altrimenti quelli del login.
+    private var accountInfo: XtreamUserInfo? { info ?? app.userInfo }
 
     var body: some View {
         NavigationStack {
             Form {
-                Section("Account") {
+                Section {
                     row("Utente", app.account?.username ?? "—")
                     row("Server", app.account?.serverLabel ?? "—")
-                    row("Stato", info?.status ?? "—")
-                    row("Scadenza", Fmt.day(info?.expDate))
-                    if let max = info?.maxConnections {
-                        row("Connessioni", "\(info?.activeConnections ?? 0) di \(max)")
+                    // Dati appena chiesti al server, altrimenti quelli del login: mai
+                    // "Illimitato" solo perché la richiesta è in corso o non è riuscita.
+                    row("Stato", accountInfo?.status ?? "—")
+                    row("Scadenza", accountInfo == nil ? (loading ? "…" : "—") : Fmt.day(accountInfo?.expDate))
+                    if let max = accountInfo?.maxConnections {
+                        row("Connessioni", "\(accountInfo?.activeConnections ?? 0) di \(max)")
                     }
                     NavigationLink {
                         AccountsView()
                     } label: {
                         Label(app.savedAccounts.count > 1 ? "Cambia account (\(app.savedAccounts.count))" : "Aggiungi o cambia account",
                               systemImage: "person.2")
+                    }
+                } header: {
+                    Text("Account")
+                } footer: {
+                    if accountInfo?.maxConnections == 1 {
+                        Text("Una sola connessione: dopo aver chiuso un canale il server la libera dopo 10–40 secondi; multischermo e download la occupano.")
                     }
                 }
 

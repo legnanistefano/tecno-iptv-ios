@@ -71,7 +71,7 @@ struct AirPlayPlayerView: View {
                     ProgressView().tint(.white)
                     Text(w).font(.footnote).multilineTextAlignment(.center)
                     if model.serverBusy {
-                        Text("L'abbonamento ammette una sola connessione: il server la libera dopo qualche decina di secondi.")
+                        Text("Il server sta liberando la connessione precedente: riprovo da solo fra qualche secondo.")
                             .font(.caption2).multilineTextAlignment(.center).foregroundStyle(.white.opacity(0.7))
                     }
                     if let d = model.diagnostic {
@@ -253,7 +253,10 @@ final class AirPlayPlaybackModel: ObservableObject {
     deinit {
         // Rete di sicurezza: un lettore sparito senza stop() non tiene acceso lo schermo.
         let holder = wakeHolder
-        Task { @MainActor in ScreenWake.keepAwake(false, by: holder) }
+        Task { @MainActor in
+            ScreenWake.keepAwake(false, by: holder)
+            DownloadManager.shared.endPlayback(holder)
+        }
     }
 
     var currentSeconds: Double {
@@ -281,6 +284,8 @@ final class AirPlayPlaybackModel: ObservableObject {
         currentURL = url
         currentStart = startSeconds
         AirPlayPlaybackModel.active = self
+        // Flusso aperto (anche sulla TV): con una sola connessione i download aspettano.
+        if !url.isFileURL { DownloadManager.shared.beginPlayback(wakeHolder) }
         observeInterruptions()
         startWatchdog()
         load(url, startSeconds: startSeconds)
@@ -643,6 +648,7 @@ final class AirPlayPlaybackModel: ObservableObject {
         if AirPlayPlaybackModel.active === self { AirPlayPlaybackModel.active = nil }
         holdBackground(false)
         ScreenWake.keepAwake(false, by: wakeHolder)
+        DownloadManager.shared.endPlayback(wakeHolder)
     }
 
     /// Pubblica avanzamento, durata e play/pausa (modalità Picture in Picture).

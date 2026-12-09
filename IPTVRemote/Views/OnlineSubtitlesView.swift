@@ -59,8 +59,8 @@ struct OnlineSubtitlesView: View {
         }
         .navigationTitle("Sottotitoli online")
         .navigationBarTitleDisplayMode(.inline)
-        .task { await search() }
-        .onChange(of: language) { _ in Task { await search() } }
+        // Cambiando lingua la ricerca precedente si annulla (niente lista della lingua sbagliata).
+        .task(id: language) { await search() }
     }
 
     private func row(_ r: OpenSubtitleResult) -> some View {
@@ -86,15 +86,18 @@ struct OnlineSubtitlesView: View {
         guard OpenSubtitlesSettings.hasKey else { return }
         loading = true
         errorText = nil
-        defer { loading = false }
+        // Una ricerca annullata (lingua cambiata) non spegne la rotellina di quella nuova.
+        defer { if !Task.isCancelled { loading = false } }
         let ctx = await request.resolve()
         searchedTitle = ctx.isEpisode ? "\(ctx.title) · S\(ctx.season ?? 0) E\(ctx.episode ?? 0)"
                                       : (ctx.year.map { "\(ctx.title) (\($0))" } ?? ctx.title)
         do {
             let list = try await OpenSubtitlesService.search(ctx, language: language)
+            guard !Task.isCancelled else { return }
             results = list
             if list.isEmpty { errorText = OpenSubtitlesError.noResults.errorDescription }
         } catch {
+            if Task.isCancelled { return }
             results = []
             errorText = error.localizedDescription
         }

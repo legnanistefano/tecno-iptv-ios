@@ -69,8 +69,9 @@ struct DetailHero: View {
     /// Riga dei metadati già formattata (può essere vuota).
     let meta: String
 
-    private var backdropURL: URL? { cleaned(backdrop).flatMap { URL(string: $0) } }
-    private var posterURL: URL? { cleaned(poster).flatMap { URL(string: $0) } }
+    // TMDB: sfondo a w780 e locandina sfocata a w342 (non "original": meno memoria).
+    private var backdropURL: URL? { ImageSizing.url(cleaned(backdrop), tmdb: "w780") }
+    private var posterURL: URL? { ImageSizing.url(cleaned(poster), tmdb: "w342") }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {

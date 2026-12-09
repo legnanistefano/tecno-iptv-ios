@@ -92,6 +92,7 @@ final class MultiViewModel: ObservableObject {
     func startAll() {
         running = true
         backgrounded = false
+        DownloadManager.shared.beginPlayback("multiview")   // con una connessione i download aspettano
         VLCController.activateAudioSession()
         // Il riquadro con l'audio parte per primo.
         var ordered = tiles
@@ -111,6 +112,7 @@ final class MultiViewModel: ObservableObject {
         running = false
         backgrounded = false
         for t in tiles { stopTile(t) }
+        DownloadManager.shared.endPlayback("multiview")
     }
 
     /// "Riprova" su un riquadro in errore.

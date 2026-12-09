@@ -53,7 +53,15 @@ struct IPTVRemoteApp: App {
         }
         // Tornando nell'app (es. da OpenVPN Connect) ricontrolla se la VPN è attiva.
         .onChange(of: scenePhase) { phase in
-            if phase == .active { vpn.refreshSoon() }
+            if phase == .active {
+                vpn.refreshSoon()
+                // L'app resta sospesa anche per giorni: guida (limite di 6 h già dentro
+                // ensureEPG) e liste scadute si aggiornano al ritorno.
+                if app.phase == .loggedIn {
+                    app.ensureEPG()
+                    app.refreshStaleLoaded()
+                }
+            }
             // >>> onda5-system: all'uscita aggiorna i programmi per i widget.
             if phase == .background { WidgetSnapshotService.shared.writeNow() }
             // <<< onda5-system

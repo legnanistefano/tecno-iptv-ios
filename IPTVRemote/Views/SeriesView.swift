@@ -43,22 +43,24 @@ struct SeriesView: View {
         NavigationStack {
             Group {
                 switch state {
-                case .loading, .idle: StatusView(message: "Carico le serie…")
+                case .loading, .idle: StatusView(message: "Carico le serie…", loading: true)
                 case .failed(let m): StatusView(message: m, isError: true) { Task { await load(force: true) } }
                 case .loaded:
+                    // Filtro e ordinamento calcolati una volta per aggiornamento della vista.
+                    let list = filtered
                     VStack(spacing: 0) {
                         HStack {
                             CategoryChips(categories: visibleCats, selected: $selectedCat)
                             FavFilterButton(on: $onlyFav)
                         }
-                        CatalogStatusLine(kind: .series, count: filtered.count, noun: "serie")
+                        CatalogStatusLine(kind: .series, count: list.count, noun: "serie")
                         ScrollView {
                           VStack(spacing: 0) {   // niente spazio extra quando la fila è vuota
                             if selectedCat == nil && search.isEmpty && !onlyFav {
                                 ContinueWatchingRail(kind: "ep")
                             }
                             LazyVGrid(columns: colsGrid, spacing: 14) {
-                                ForEach(filtered) { s in
+                                ForEach(list) { s in
                                     NavigationLink { SeriesDetailView(series: s) } label: {
                                         PosterCard(title: s.name, image: s.cover)
                                     }
@@ -70,6 +72,13 @@ struct SeriesView: View {
                           }
                         }
                         .refreshable { await load(force: true) }
+                        .overlay {
+                            if list.isEmpty && !app.isM3U {
+                                StatusView(message: onlyFav
+                                           ? "Nessun preferito qui.\nTieni premuto una serie e scegli «Aggiungi ai preferiti»."
+                                           : (search.isEmpty ? "Nessuna serie in questa categoria." : "Nessun risultato per «\(search)»."))
+                            }
+                        }
                     }
                 }
             }
@@ -146,13 +155,17 @@ struct SeriesDetailView: View {
     var body: some View {
         Group {
             switch state {
-            case .loading, .idle: StatusView(message: "Carico gli episodi…")
+            case .loading, .idle: StatusView(message: "Carico gli episodi…", loading: true)
             case .failed(let m): StatusView(message: m, isError: true) { Task { await load() } }
             case .loaded:
                 List {
                     seriesHeader
                         .listRowInsets(EdgeInsets())
                         .listRowSeparator(.hidden)
+                    if episodes.isEmpty {
+                        Text("Nessun episodio disponibile su questo server.")
+                            .foregroundStyle(.secondary)
+                    }
                     ForEach(bySeason, id: \.season) { group in
                         Section {
                             ForEach(group.items) { ep in
@@ -194,6 +207,7 @@ struct SeriesDetailView: View {
                 Button { app.toggleFavorite("series", series.seriesId) } label: {
                     Image(systemName: app.isFavorite("series", series.seriesId) ? "star.fill" : "star")
                 }
+                .accessibilityLabel(app.isFavorite("series", series.seriesId) ? "Togli dai preferiti" : "Aggiungi ai preferiti")
             }
         }
         .task { if case .idle = state { await load() } }

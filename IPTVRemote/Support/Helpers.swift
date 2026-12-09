@@ -35,14 +35,18 @@ struct CategoryChips: View {
 
     private func chip(title: String, id: String?) -> some View {
         let isOn = selected == id
-        return Text(title)
-            .font(.subheadline)
-            .lineLimit(1)
-            .padding(.horizontal, 14).padding(.vertical, 7)
-            .background(isOn ? Color.accentColor : Color.secondary.opacity(0.18))
-            .foregroundStyle(isOn ? Color.white : Color.primary)
-            .clipShape(Capsule())
-            .onTapGesture { selected = id }
+        // Button (non onTapGesture): VoiceOver lo legge come pulsante, con lo stato selezionato.
+        return Button { selected = id } label: {
+            Text(title)
+                .font(.subheadline)
+                .lineLimit(1)
+                .padding(.horizontal, 14).padding(.vertical, 7)
+                .background(isOn ? Color.accentColor : Color.secondary.opacity(0.18))
+                .foregroundStyle(isOn ? Color.white : Color.primary)
+                .clipShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(isOn ? AccessibilityTraits.isSelected : [])
     }
 }
 
@@ -57,7 +61,8 @@ struct Poster: View {
     var contentMode: ContentMode = .fill
 
     var body: some View {
-        AsyncImage(url: url.flatMap { URL(string: $0) }) { phase in
+        // Locandine TMDB alla misura della cella (non "original": meno memoria e decodifica).
+        AsyncImage(url: ImageSizing.url(url, tmdb: max(width, height) > 200 ? "w500" : "w342")) { phase in
             switch phase {
             case .success(let img):
                 img.resizable().interpolation(.high).aspectRatio(contentMode: contentMode)
@@ -72,14 +77,34 @@ struct Poster: View {
     }
 }
 
+/// URL delle immagini alla misura giusta: per image.tmdb.org si sostituisce la misura
+/// nel percorso (…/t/p/original/x.jpg → …/t/p/w342/x.jpg). Le altre restano invariate.
+enum ImageSizing {
+    static func url(_ s: String?, tmdb size: String) -> URL? {
+        guard let s, !s.isEmpty else { return nil }
+        if s.contains("image.tmdb.org"), let r = s.range(of: "/t/p/") {
+            let rest = s[r.upperBound...]
+            if let slash = rest.firstIndex(of: "/") {
+                return URL(string: String(s[..<r.upperBound]) + size + String(rest[slash...]))
+            }
+        }
+        return URL(string: s)
+    }
+}
+
 /// Vista di stato comune (loading / errore / vuoto) con pulsante riprova.
 struct StatusView: View {
     let message: String
     var isError: Bool = false
+    /// Caricamento in corso: mostra la rotellina sopra il testo.
+    var loading: Bool = false
     var retry: (() -> Void)? = nil
 
     var body: some View {
         VStack(spacing: 12) {
+            if loading {
+                ProgressView().controlSize(.large)
+            }
             if isError {
                 Image(systemName: "exclamationmark.triangle").font(.largeTitle).foregroundStyle(.orange)
             }

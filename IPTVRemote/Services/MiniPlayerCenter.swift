@@ -92,6 +92,7 @@ final class MiniPlayerCenter: ObservableObject {
         var s = s
         if let d = s.sleepDeadline, d <= Date() { s.sleepDeadline = nil }
         session = s
+        if !s.url.isFileURL { DownloadManager.shared.beginPlayback("mini-player") }
         let ctl = s.controller
         ctl.applyMultiViewFit()          // nel riquadro piccolo sempre "Adatta" (formato salvato intatto)
         hook(ctl, live: s.live)
@@ -178,6 +179,7 @@ final class MiniPlayerCenter: ObservableObject {
         if handOff { LiveActivityManager.shared.keepThroughHandOff() }   // onda5-system (merge)
         NowPlayingService.shared.deactivate()
         PlayerRemote.shared.detach()
+        DownloadManager.shared.endPlayback("mini-player")
     }
 
     private func saveResume(_ s: MiniPlayerSession) {

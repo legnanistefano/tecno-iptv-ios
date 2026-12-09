@@ -355,11 +355,48 @@ final class DownloadManager: NSObject, ObservableObject {
         return limit > 0 ? max(1, min(Self.maxParallel, limit)) : Self.maxParallel
     }
 
+    // MARK: Riproduzione in corso (connessione unica)
+
+    /// Flussi di rete aperti in questo momento (schermo intero, mini-lettore,
+    /// multischermo, AirPlay/PiP), per chiave. Con UNA sola connessione la coda non
+    /// parte mentre se ne guarda uno: il download prenderebbe la connessione e il
+    /// lettore (o la TV in AirPlay) riceverebbe 403 finché il download non finisce.
+    @Published private(set) var playbackHolds: Set<String> = []
+    private var playbackResumeTask: Task<Void, Never>?
+
+    /// C'è un flusso di rete aperto dall'app.
+    var isPlaybackActive: Bool { !playbackHolds.isEmpty }
+
+    /// La coda è ferma perché si sta guardando qualcosa con una sola connessione.
+    var heldByPlayback: Bool { maxConcurrent == 1 && !playbackHolds.isEmpty }
+
+    /// Un lettore ha aperto un flusso di rete (idempotente per chiave).
+    func beginPlayback(_ key: String) {
+        playbackHolds.insert(key)
+        playbackResumeTask?.cancel(); playbackResumeTask = nil
+    }
+
+    /// Il lettore ha chiuso il flusso. Quando non ne resta nessuno la coda riparte dopo
+    /// 20 s: il server libera la connessione ~10 s dopo un .ts e fino a ~40 s dopo
+    /// l'HLS (un eventuale 403 residuo rimette comunque il download in coda).
+    func endPlayback(_ key: String) {
+        guard playbackHolds.remove(key) != nil, playbackHolds.isEmpty else { return }
+        playbackResumeTask?.cancel()
+        playbackResumeTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 20_000_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.playbackResumeTask = nil
+            self.pumpQueue()
+        }
+    }
+
     // MARK: Coda
 
     /// Avvia i download in coda (dal più vecchio) finché ci sono posti liberi.
     private func pumpQueue() {
         guard reconciled else { return }
+        // Una sola connessione e un flusso aperto: si aspetta che il lettore si chiuda.
+        if maxConcurrent == 1 && !playbackHolds.isEmpty { return }
         var changed = false
         // Gli annullamenti non ancora conclusi tengono ancora aperta la connessione:
         // contano come posti occupati (limite di connessioni del server).
@@ -637,7 +674,11 @@ final class DownloadManager: NSObject, ObservableObject {
     /// "Scarica stagione"). Solo se non ci sono download in corso (non si occupa una
     /// connessione in più) e se la VPN non è richiesta e spenta. nil se non si sa.
     func estimateSize(of url: URL) async -> Int64? {
-        guard activeCount == 0, !VPNMonitor.shared.needsGate(for: url) else { return nil }
+        // Con una sola connessione la HEAD la occuperebbe proprio mentre parte il primo
+        // episodio (403): la stima è facoltativa, si rinuncia.
+        guard activeCount == 0, !isPlaybackActive,
+              UserDefaults.standard.integer(forKey: Self.connectionLimitKey) != 1,
+              !VPNMonitor.shared.needsGate(for: url) else { return nil }
         var req = URLRequest(url: url, timeoutInterval: 8)
         req.httpMethod = "HEAD"
         guard let result = try? await URLSession.shared.data(for: req),

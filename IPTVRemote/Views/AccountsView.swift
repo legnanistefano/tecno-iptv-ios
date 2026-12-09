@@ -5,6 +5,8 @@ import XtreamKit
 struct AccountsView: View {
     @EnvironmentObject var app: AppState
     @State private var adding = false
+    /// Account da eliminare, in attesa di conferma.
+    @State private var toDelete: XtreamAccount?
 
     var body: some View {
         List {
@@ -24,7 +26,7 @@ struct AccountsView: View {
                     }
                     .swipeActions {
                         if !isActive(acc) {
-                            Button(role: .destructive) { app.removeAccount(acc) } label: {
+                            Button(role: .destructive) { toDelete = acc } label: {
                                 Label("Elimina", systemImage: "trash")
                             }
                         }
@@ -39,6 +41,16 @@ struct AccountsView: View {
         }
         .navigationTitle("Account")
         .sheet(isPresented: $adding) { AddAccountSheet() }
+        .confirmationDialog("Eliminare l'account?",
+                            isPresented: Binding(get: { toDelete != nil }, set: { if !$0 { toDelete = nil } }),
+                            titleVisibility: .visible) {
+            Button("Elimina", role: .destructive) {
+                if let a = toDelete { app.removeAccount(a) }
+                toDelete = nil
+            }
+        } message: {
+            Text("Server, utente e password verranno tolti da questo iPhone.")
+        }
     }
 
     private func isActive(_ a: XtreamAccount) -> Bool {

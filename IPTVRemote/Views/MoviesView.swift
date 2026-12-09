@@ -43,22 +43,24 @@ struct MoviesView: View {
         NavigationStack {
             Group {
                 switch state {
-                case .loading, .idle: StatusView(message: "Carico i film…")
+                case .loading, .idle: StatusView(message: "Carico i film…", loading: true)
                 case .failed(let m): StatusView(message: m, isError: true) { Task { await load(force: true) } }
                 case .loaded:
+                    // Filtro e ordinamento calcolati una volta per aggiornamento della vista.
+                    let list = filtered
                     VStack(spacing: 0) {
                         HStack {
                             CategoryChips(categories: visibleCats, selected: $selectedCat)
                             FavFilterButton(on: $onlyFav)
                         }
-                        CatalogStatusLine(kind: .vod, count: filtered.count, noun: "film")
+                        CatalogStatusLine(kind: .vod, count: list.count, noun: "film")
                         ScrollView {
                           VStack(spacing: 0) {   // niente spazio extra quando la fila è vuota
                             if selectedCat == nil && search.isEmpty && !onlyFav {
                                 ContinueWatchingRail(kind: "movie")
                             }
                             LazyVGrid(columns: colsGrid, spacing: 14) {
-                                ForEach(filtered) { m in
+                                ForEach(list) { m in
                                     NavigationLink { MovieDetailView(movie: m) } label: {
                                         PosterCard(title: m.name, image: m.icon)
                                     }
@@ -70,6 +72,13 @@ struct MoviesView: View {
                           }
                         }
                         .refreshable { await load(force: true) }
+                        .overlay {
+                            if list.isEmpty {
+                                StatusView(message: onlyFav
+                                           ? "Nessun preferito qui.\nTieni premuto un film e scegli «Aggiungi ai preferiti»."
+                                           : (search.isEmpty ? "Nessun film in questa categoria." : "Nessun risultato per «\(search)»."))
+                            }
+                        }
                     }
                 }
             }
@@ -123,7 +132,7 @@ struct PosterCard: View {
     let image: String?
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            AsyncImage(url: image.flatMap { URL(string: $0) }) { phase in
+            AsyncImage(url: ImageSizing.url(image, tmdb: "w342")) { phase in
                 switch phase {
                 case .success(let img): img.resizable().interpolation(.high).scaledToFill()
                 default:
@@ -189,6 +198,7 @@ struct MovieDetailView: View {
                             Image(systemName: app.isFavorite("movie", movie.streamId) ? "star.fill" : "star")
                         }
                         .buttonStyle(.bordered)
+                        .accessibilityLabel(app.isFavorite("movie", movie.streamId) ? "Togli dai preferiti" : "Aggiungi ai preferiti")
                     }
                     .controlSize(.large)
 
@@ -256,27 +266,33 @@ struct MovieDetailView: View {
         case .downloading:
             Button { downloads.pause(id: resumeKey) } label: { Image(systemName: "pause.fill") }
                 .buttonStyle(.bordered)
+                .accessibilityLabel("Metti in pausa il download")
         case .queued:
             // In coda dietro altri download: l'orologio lo segnala, il tocco lo mette in pausa.
             Button { downloads.pause(id: resumeKey) } label: { Image(systemName: "clock") }
                 .buttonStyle(.bordered)
+                .accessibilityLabel("In coda, tocca per mettere in pausa")
         case .paused, .failed:
             Button { downloads.resume(id: resumeKey) } label: { Image(systemName: "arrow.clockwise") }
                 .buttonStyle(.bordered)
+                .accessibilityLabel("Riprendi il download")
         case .completed:
             Button(role: .destructive) { downloads.remove(id: resumeKey) } label: {
                 Image(systemName: "trash")
             }
             .buttonStyle(.bordered)
+            .accessibilityLabel("Elimina il download")
         default:   // nil
             Button { startDownload() } label: { Image(systemName: "arrow.down.circle") }
                 .buttonStyle(.bordered)
+                .accessibilityLabel("Scarica")
         }
     }
 
     private func startDownload() {
         let ext = info?.containerExtension ?? movie.containerExtension
         guard let url = app.client?.movieURL(streamId: movie.streamId, ext: ext) else { return }
+        downloads.setServerConnectionLimit(app.userInfo?.maxConnections)   // niente 2 download con 1 connessione
         downloads.start(id: resumeKey, title: movie.name,
                         poster: info?.cover ?? movie.icon, remoteURL: url, ext: ext)
     }

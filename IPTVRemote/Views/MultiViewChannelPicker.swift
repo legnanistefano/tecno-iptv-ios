@@ -4,6 +4,8 @@ import XtreamKit
 /// Scelta del canale per un riquadro del multischermo:
 /// ricerca, prima i preferiti, poi i visti di recente, poi tutti i canali.
 struct MultiViewChannelPicker: View {
+    /// Un solo timer condiviso (creato nel body ripartirebbe a ogni aggiornamento).
+    private static let minuteTick = Timer.publish(every: 60, on: .main, in: .common).autoconnect()
     @EnvironmentObject var app: AppState
     @Environment(\.dismiss) private var dismiss
 
@@ -67,7 +69,7 @@ struct MultiViewChannelPicker: View {
                 ToolbarItem(placement: .cancellationAction) { Button("Chiudi") { dismiss() } }
             }
         }
-        .onReceive(Timer.publish(every: 60, on: .main, in: .common).autoconnect()) { now = $0 }
+        .onReceive(Self.minuteTick) { now = $0 }
     }
 
     private func row(_ ch: XtreamLiveStream) -> some View {

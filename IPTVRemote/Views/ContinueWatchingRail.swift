@@ -25,6 +25,8 @@ struct ContinueWatchingRail: View {
                         ForEach(entries, id: \.key) { e in
                             card(e.key, e.meta)
                                 .onTapGesture { play(e.key, e.meta) }
+                                .accessibilityElement(children: .combine)
+                                .accessibilityAddTraits(.isButton)
                                 .contextMenu {
                                     Button(role: .destructive) { app.forgetResume(e.key) } label: {
                                         Label("Togli da Continua a guardare", systemImage: "xmark.circle")
@@ -46,7 +48,7 @@ struct ContinueWatchingRail: View {
     private func card(_ key: String, _ m: ResumeMeta) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             ZStack(alignment: .bottom) {
-                AsyncImage(url: m.poster.flatMap { URL(string: $0) }) { phase in
+                AsyncImage(url: ImageSizing.url(m.poster, tmdb: "w342")) { phase in
                     switch phase {
                     case .success(let img): img.resizable().interpolation(.high).scaledToFill()
                     default:

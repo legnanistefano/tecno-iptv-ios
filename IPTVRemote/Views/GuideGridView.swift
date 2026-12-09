@@ -128,7 +128,7 @@ struct GuideGridView: View {
                         .foregroundStyle(on ? Color.white : Color.primary)
                         .clipShape(Capsule())
                         .onTapGesture { scrollToDay(day, in: tl) }
-                        .accessibilityAddTraits(.isButton)
+                        .accessibilityAddTraits(on ? AccessibilityTraits([.isButton, .isSelected]) : AccessibilityTraits.isButton)
                 }
             }
             .padding(.horizontal)

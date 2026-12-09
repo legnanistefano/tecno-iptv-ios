@@ -1612,6 +1612,8 @@ struct PlayerView: View {
         didBegin = true
         let start = (!live && currentResumeKey != nil) ? app.resumePosition(currentResumeKey!) : 0
         pauseDownloadsIfSingleConnection()
+        // Flusso di rete aperto: con una sola connessione la coda dei download aspetta.
+        if !url.isFileURL { DownloadManager.shared.beginPlayback(screenWakeKey) }
         // >>> onda5-mini
         if continuingFromMini {
             vlc.prepareForFullScreen()            // dal mini-lettore: stesso flusso (diretta o film), continua
@@ -1709,6 +1711,7 @@ struct PlayerView: View {
         }
         screenWakeReleased = true
         ScreenWake.keepAwake(false, by: screenWakeKey)
+        DownloadManager.shared.endPlayback(screenWakeKey)   // il mini/multischermo tiene la sua
         if landscape { OrientationLock.set(.portrait) }
         OrientationLock.unlock()
     }

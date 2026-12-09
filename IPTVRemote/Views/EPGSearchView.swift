@@ -67,7 +67,7 @@ struct EPGSearchView: View {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         if app.epg.isEmpty {
             if app.epgLoading {
-                StatusView(message: "Scarico la guida TV…")
+                StatusView(message: "Scarico la guida TV…", loading: true)
             } else {
                 StatusView(message: "Guida TV non disponibile.")
             }

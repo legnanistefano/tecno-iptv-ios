@@ -114,7 +114,7 @@ struct GuideView: View {
     private var gridBody: some View {
         let list = withGuide
         if app.epgLoading && app.epg.isEmpty {
-            StatusView(message: "Scarico la guida TV…")
+            StatusView(message: "Scarico la guida TV…", loading: true)
         } else if list.isEmpty {
             StatusView(message: "Guida TV non disponibile per questi canali.")
         } else {
@@ -147,6 +147,7 @@ struct GuideView: View {
                                     .foregroundStyle(s == slot ? Color.white : Color.primary)
                                     .clipShape(Capsule())
                                     .onTapGesture { slot = s }
+                                    .accessibilityAddTraits(s == slot ? AccessibilityTraits([.isButton, .isSelected]) : AccessibilityTraits.isButton)
                                     .id(s)
                             }
                         }
@@ -157,7 +158,7 @@ struct GuideView: View {
                     .onAppear { proxy.scrollTo(slot, anchor: UnitPoint(x: 0.2, y: 0.5)) }
                 }
                 if app.epgLoading && app.epg.isEmpty {
-                    StatusView(message: "Scarico la guida TV…")
+                    StatusView(message: "Scarico la guida TV…", loading: true)
                 } else if withGuide.isEmpty {
                     StatusView(message: "Guida TV non disponibile per questi canali.")
                 } else {

@@ -412,6 +412,11 @@ public struct XtreamSeriesInfo: Decodable {
         var map: [Int: [XtreamEpisode]] = [:]
         if let eps = try? c.decodeIfPresent([String: [XtreamEpisode]].self, forKey: .episodes) {
             for (k, v) in eps { map[Int(k) ?? 0] = v }
+        } else if let arr = try? c.decodeIfPresent([[XtreamEpisode]].self, forKey: .episodes) {
+            // Alcuni pannelli (XUI, vecchi Xtream) mandano un array per stagione.
+            for (i, list) in arr.enumerated() {
+                for ep in list { map[ep.season ?? (i + 1), default: []].append(ep) }
+            }
         }
         episodesBySeason = map
         details = try? c.decodeIfPresent(XtreamMediaDetails.self, forKey: .info)

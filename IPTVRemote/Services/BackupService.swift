@@ -918,7 +918,7 @@ enum BackupService {
     private static func syncServices() {
         let d = UserDefaults.standard
         let vpn = VPNMonitor.shared
-        let mode = (d.object(forKey: "vpnCheckMode") as? Int).flatMap { VPNCheckMode(rawValue: $0) } ?? .warn
+        let mode = (d.object(forKey: "vpnCheckMode") as? Int).flatMap { VPNCheckMode(rawValue: $0) } ?? .off
         if vpn.mode != mode { vpn.mode = mode }
         let method = (d.object(forKey: "vpnActivationMethod") as? Int).flatMap { VPNActivationMethod(rawValue: $0) } ?? .shortcut
         if vpn.activationMethod != method { vpn.activationMethod = method }

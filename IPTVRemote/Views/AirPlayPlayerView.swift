@@ -273,6 +273,7 @@ final class AirPlayPlaybackModel: ObservableObject {
         pending = nil
         awaitingRoute = false
         retryTask?.cancel(); retryTask = nil
+        healthyTask?.cancel(); healthyTask = nil
         failureSeriesStart = nil
         attempt = 0
         serverBusy = false
@@ -390,6 +391,18 @@ final class AirPlayPlaybackModel: ObservableObject {
                 self.handleFailure(message: msg, item: it)
             }
         })
+        // Diretta HLS chiusa dal server (la playlist "finisce"): per una diretta non è la
+        // fine vera, si riaggancia. Per un film è la fine del contenuto: nessun tentativo.
+        itemObservers.append(nc.addObserver(forName: .AVPlayerItemDidPlayToEndTime,
+                                            object: item, queue: .main) { [weak self] n in
+            guard let it = n.object as? AVPlayerItem else { return }
+            Task { @MainActor in
+                guard let self, self.player.currentItem === it else { return }
+                let d = it.duration.seconds
+                if d.isFinite && d > 0 { return }
+                self.handleFailure(message: "La diretta si è interrotta", item: it)
+            }
+        })
         // Diagnostica: codice HTTP di ogni errore di rete (403 = connessione occupata).
         itemObservers.append(nc.addObserver(forName: .AVPlayerItemNewErrorLogEntry,
                                             object: item, queue: .main) { [weak self] n in
@@ -413,16 +426,28 @@ final class AirPlayPlaybackModel: ObservableObject {
         itemObservers.removeAll()
     }
 
-    /// Il flusso suona davvero: la serie di errori è finita.
+    /// Il flusso suona: si toglie l'avviso di attesa. La serie di errori (finestra di
+    /// 120 s e contatore) si azzera solo dopo 20 s di riproduzione stabile: una playlist
+    /// che risponde ma con i segmenti in 403 suona un attimo e poi cade di nuovo, e non
+    /// deve riaprire la finestra all'infinito.
     private func playbackStarted() {
         retryTask?.cancel(); retryTask = nil
-        failureSeriesStart = nil
-        attempt = 0
         waitingSince = nil
         if waitingText != nil { waitingText = nil }
         if serverBusy { serverBusy = false }
         if diagnostic != nil { diagnostic = nil }
+        healthyTask?.cancel()
+        healthyTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 20_000_000_000)
+            guard let self, !Task.isCancelled,
+                  self.player.timeControlStatus == .playing else { return }
+            self.healthyTask = nil
+            self.failureSeriesStart = nil
+            self.attempt = 0
+        }
     }
+
+    private var healthyTask: Task<Void, Never>?
 
     /// Codice HTTP dell'ultimo errore dell'item (dal registro degli errori o, per il 403,
     /// dall'errore di CoreMedia -12660).
@@ -459,6 +484,7 @@ final class AirPlayPlaybackModel: ObservableObject {
         guard let url = currentURL, errorText == nil else { return }
         // Un tentativo è già in programma: altri avvisi dello stesso item non contano.
         guard retryTask == nil else { return }
+        healthyTask?.cancel(); healthyTask = nil
         let status = item.flatMap { Self.httpStatus(of: $0) }
         let formatError: Bool = {
             guard let code = (item?.error as? AVError)?.code else { return false }
@@ -595,6 +621,7 @@ final class AirPlayPlaybackModel: ObservableObject {
 
     func stop() {
         retryTask?.cancel(); retryTask = nil
+        healthyTask?.cancel(); healthyTask = nil
         stopWatchdog()
         removeRouteObserver()
         pending = nil

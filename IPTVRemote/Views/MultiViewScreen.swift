@@ -33,6 +33,9 @@ struct MultiViewScreen: View {
     /// Riquadro aperto a schermo intero (al ritorno segue l'eventuale cambio canale).
     @State private var fullTileID: UUID?
     @State private var fullOpen = false
+    /// Lo schermo intero è stato chiuso per sempre (timer di spegnimento, Stop dal Watch):
+    /// al ritorno si chiude anche il multischermo invece di far ripartire i riquadri.
+    @State private var closeAfterFullScreen = false
     /// Apertura dello schermo intero in attesa che i flussi dei riquadri si chiudano.
     @State private var fullOpenTask: Task<Void, Never>?
     /// L'interfaccia era già orizzontale all'apertura: alla chiusura non forzare il verticale.
@@ -118,7 +121,8 @@ struct MultiViewScreen: View {
                        channels: l.channels, channelIndex: l.index,
                        adoptedPlayer: l.player,
                        // onda5-fix: chiusura sempre presente, così "Riduci" non compare dal multischermo.
-                       onHandBack: { c in l.player != nil && model.acceptsReturn(of: c) })
+                       onHandBack: { c in l.player != nil && model.acceptsReturn(of: c) },
+                       onFinalClose: { closeAfterFullScreen = true })
                 .environmentObject(app)
         }
     }
@@ -388,6 +392,11 @@ struct MultiViewScreen: View {
 
     private func returnFromFullScreen() {
         fullOpen = false
+        if closeAfterFullScreen {
+            closeAfterFullScreen = false
+            close()
+            return
+        }
         guard !closing, !tornDown else { return }
         // Il player ha riacceso lo standby e sbloccato la rotazione: ripristina.
         ScreenWake.keepAwake(true, by: screenWakeKey)

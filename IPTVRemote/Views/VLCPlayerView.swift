@@ -134,6 +134,8 @@ final class VLCController: NSObject, ObservableObject {
     private(set) var sourceURL: URL?
     private var isLive = false
     private var userStopped = false       // true quando l'utente chiude il player
+    /// Stava suonando quando è arrivata una chiamata (o Siri, una sveglia): riprende alla fine.
+    private var resumeAfterInterruption = false
     private var isRestarting = false      // ignora il .stopped generato da noi
     /// Tentativi di riconnessione della serie in corso (anche per "Riconnessione… (n)").
     @Published private(set) var retryCount = 0
@@ -195,6 +197,40 @@ final class VLCController: NSObject, ObservableObject {
         compressorInInstance = made.compressor
         super.init()
         player.delegate = self
+        NotificationCenter.default.addObserver(self, selector: #selector(audioInterrupted(_:)),
+                                               name: AVAudioSession.interruptionNotification, object: nil)
+    }
+
+    /// Chiamate, Siri, sveglie: iOS disattiva la sessione audio e l'uscita di libVLC si
+    /// ferma. Alla fine si riattiva la sessione e si riprende (la diretta si riaggancia:
+    /// dopo una chiamata il flusso è fermo da troppo). Durante l'interruzione la
+    /// sorveglianza della diretta è spenta, così il blocco non conta come caduta.
+    @objc private func audioInterrupted(_ n: Notification) {
+        guard let raw = n.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+              let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+        let optRaw = (n.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt) ?? 0
+        let shouldResume = AVAudioSession.InterruptionOptions(rawValue: optRaw).contains(.shouldResume)
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.userStopped, self.player.media != nil else { return }
+            switch type {
+            case .began:
+                self.resumeAfterInterruption = self.player.isPlaying || self.buffering
+                if self.resumeAfterInterruption { self.stopWatchdog() }
+            case .ended:
+                guard self.resumeAfterInterruption else { return }
+                self.resumeAfterInterruption = false
+                VLCController.activateAudioSession()
+                if self.isLive && !self.livePaused {
+                    // Senza "riprendi" (es. app musicale partita dopo): diretta in pausa
+                    // (differita), si riprende con Play.
+                    if shouldResume { self.retryNow() } else { self.pause() }
+                } else if shouldResume {
+                    self.player.play()
+                }
+            @unknown default:
+                break
+            }
+        }
     }
 
     override convenience init() {

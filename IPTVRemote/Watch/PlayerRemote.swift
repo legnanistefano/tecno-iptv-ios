@@ -42,27 +42,30 @@ final class PlayerRemote: ObservableObject {
     /// Il lettore è comparso: registra le sue azioni.
     func attach(_ h: Handlers) {
         handlers = h
-        canNext = h.next != nil
-        canPrevious = h.previous != nil
-        active = true
+        // Si assegna solo se cambia: ogni assegnazione di @Published avvisa WatchBridge,
+        // che rispedisce al Watch tutto il contesto (elenco dei canali compreso).
+        if canNext != (h.next != nil) { canNext = h.next != nil }
+        if canPrevious != (h.previous != nil) { canPrevious = h.previous != nil }
+        if !active { active = true }
     }
 
     /// Il lettore si è chiuso: niente più comandi (se è ancora lui a essere attaccato).
     func detach() {
         handlers = nil
-        active = false
-        title = ""
-        playing = false
-        live = false
-        canNext = false
-        canPrevious = false
+        if active { active = false }
+        if !title.isEmpty { title = "" }
+        if playing { playing = false }
+        if live { live = false }
+        if canNext { canNext = false }
+        if canPrevious { canPrevious = false }
     }
 
     /// Aggiorna lo stato "ora in riproduzione" (chiamato dal lettore quando cambia).
     func report(title: String, playing: Bool, live: Bool) {
-        self.title = title
-        self.playing = playing
-        self.live = live
+        // Chiamato ogni secondo dal lettore: si pubblica solo ciò che è cambiato.
+        if self.title != title { self.title = title }
+        if self.playing != playing { self.playing = playing }
+        if self.live != live { self.live = live }
     }
 
     // MARK: - lato telecomando (WatchBridge)

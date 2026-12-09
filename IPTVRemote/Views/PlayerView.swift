@@ -55,12 +55,16 @@ struct PlayerView: View {
     private let adoptedPlayer: VLCController?
     /// Alla chiusura: true = il lettore resta acceso (lo riprende il multischermo).
     private let onHandBack: ((VLCController) -> Bool)?
+    /// Chiusura definitiva chiesta dall'utente (timer di spegnimento, Stop dal Watch):
+    /// chi ha aperto il player (multischermo) non deve far ripartire i suoi riquadri.
+    private let onFinalClose: (() -> Void)?
 
     init(url: URL, title: String, live: Bool, resumeKey: String? = nil,
          channels: [XtreamLiveStream] = [], channelIndex: Int = 0,
          episodes: [EpisodeQueueItem] = [], episodeIndex: Int = 0,
          adoptedPlayer: VLCController? = nil,
-         onHandBack: ((VLCController) -> Bool)? = nil) {
+         onHandBack: ((VLCController) -> Bool)? = nil,
+         onFinalClose: (() -> Void)? = nil) {
         self.url = url
         self.title = title
         self.live = live
@@ -71,6 +75,7 @@ struct PlayerView: View {
         self.episodeIndex = episodeIndex
         self.adoptedPlayer = adoptedPlayer
         self.onHandBack = onHandBack
+        self.onFinalClose = onFinalClose
         // >>> onda5-mini
         // Stesso canale che suona nel mini-lettore: il player ne prende il lettore (niente riapertura).
         let fromMini = adoptedPlayer == nil ? MiniPlayerCenter.shared.claim(url: url, live: live) : nil
@@ -990,6 +995,7 @@ struct PlayerView: View {
     private func startAirPlay() {
         guard let u = systemPlayerURL() else { showIncompatibleToast(); return }
         let pos = live ? 0 : vlc.currentSeconds
+        pauseDownloadsIfSingleConnection()      // un download partito nel frattempo toglierebbe la connessione alla TV
         enterSystemPlayer()
         airPlay = AirPlayLaunch(url: u, start: pos)
     }
@@ -1003,6 +1009,7 @@ struct PlayerView: View {
         }
         guard let u = systemPlayerURL() else { showIncompatibleToast(); return }
         let pos = live ? 0 : vlc.currentSeconds
+        pauseDownloadsIfSingleConnection()      // un download partito nel frattempo toglierebbe la connessione alla TV
         enterSystemPlayer()
         pipLaunch = AirPlayLaunch(url: u, start: pos)
     }
@@ -1152,6 +1159,7 @@ struct PlayerView: View {
         guard i < channels.count else { return }
         if let p = playingIndex, p != i { previousIndex = p }
         playingIndex = i
+        app.playingLiveStreamID = channels[i].streamId
         app.noteRecentChannel(channels[i].streamId)
         updateNowPlaying()
     }
@@ -1325,6 +1333,16 @@ struct PlayerView: View {
         info = showInfo ? vlc.streamInfo() : nil
     }
 
+    /// Film/episodio in AirPlay o PiP: VLC è fermo e non aggiorna la ripresa, quindi
+    /// il punto raggiunto si legge dal lettore di sistema (ogni secondo e alla chiusura).
+    private func saveSystemPlayerResume() {
+        guard inSystemPlayer, !live, didBegin, let k = currentResumeKey,
+              let sys = AirPlayPlaybackModel.active else { return }
+        let s = sys.currentSeconds
+        let d = sys.player.currentItem?.duration.seconds ?? 0
+        if s > 5 { app.setResume(k, seconds: s, duration: d.isFinite ? d : 0) }
+    }
+
     /// Aggiornamenti periodici: info flusso e "In riproduzione".
     private func startTicker() {
         tickTask?.cancel()
@@ -1334,6 +1352,7 @@ struct PlayerView: View {
                 if Task.isCancelled { break }
                 if showInfo { info = vlc.streamInfo() }
                 updateNowPlaying()
+                saveSystemPlayerResume()
                 checkSleepTimer()
             }
         }
@@ -1363,7 +1382,7 @@ struct PlayerView: View {
         // Telecomando su Apple Watch: stesse azioni, più stop (chiude il player) e volume.
         var h = PlayerRemote.Handlers(
             playPause: { ctl.toggle() },
-            stop: { dismiss() }
+            stop: { onFinalClose?(); dismiss() }
         )
         h.volume = { dir in
             let step: Float = 1.0 / 16.0
@@ -1504,6 +1523,7 @@ struct PlayerView: View {
         // onda5-fix: anche se il lettore è passato al mini (che riaggancia onEnded).
         guard miniHandOff == nil, vlc.onEnded != nil else { sleepFading = false; return }
         // Salva il punto raggiunto prima di fermare (dopo lo stop VLC non lo sa più).
+        saveSystemPlayerResume()
         if !live, didBegin, !inSystemPlayer, let k = currentResumeKey, !currentEnded {
             let s = vlc.currentSeconds
             if s > 5 { app.setResume(k, seconds: s, duration: vlc.durationSeconds) }
@@ -1516,6 +1536,7 @@ struct PlayerView: View {
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         }
         sleepFading = false
+        onFinalClose?()
         dismiss()
     }
 
@@ -1655,9 +1676,15 @@ struct PlayerView: View {
         if miniHandOff != nil { LiveActivityManager.shared.keepThroughHandOff() }
         NowPlayingService.shared.deactivate()
         PlayerRemote.shared.detach()             // niente più comandi dal Watch verso questo player
+        // Il canale non è più a schermo intero: una richiesta dello stesso canale (Watch,
+        // widget, promemoria) deve di nuovo aprire il player (dal mini lo riprende senza riaprire).
+        if live, let p = playingIndex, p < channels.count,
+           app.playingLiveStreamID == channels[p].streamId { app.playingLiveStreamID = nil }
+        saveSystemPlayerResume()
         if !live, didBegin, let k = currentResumeKey {
             // Se è arrivato in fondo la ripresa è già stata azzerata (a meno che sia ripartito).
-            if !currentEnded || vlc.playing {
+            // Con AirPlay/PiP VLC è fermo: vale il punto appena salvato dal lettore di sistema.
+            if !inSystemPlayer, !currentEnded || vlc.playing {
                 let s = vlc.currentSeconds
                 if s > 5 { app.setResume(k, seconds: s, duration: vlc.durationSeconds) }
             }

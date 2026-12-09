@@ -714,6 +714,10 @@ final class AppState: ObservableObject {
     @Published private(set) var categoryOrder: [CatalogKind: [String]] = [:]
     /// Canale da aprire nella scheda Live TV (tocco su un promemoria).
     @Published var pendingLiveStreamID: String?
+    /// Canale in diretta a schermo intero in questo momento (non @Published: nessun ridisegno).
+    /// Watch, widget, Siri e promemoria che chiedono proprio questo canale non chiudono e
+    /// riaprono il player: con una sola connessione la riapertura riceverebbe 403.
+    var playingLiveStreamID: String?
 
     private static let maxRecentChannels = 20
 

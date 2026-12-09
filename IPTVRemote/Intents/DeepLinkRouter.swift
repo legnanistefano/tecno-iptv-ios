@@ -66,6 +66,9 @@ enum DeepLinkRouter {
     /// Avvia il canale con questo id nella scheda Live TV.
     static func play(streamId: String, app: AppState) {
         guard !streamId.isEmpty else { return }
+        // Canale già a schermo intero: niente chiusura e riapertura (con una sola
+        // connessione il server rifiuterebbe la riapertura per 10–40 s).
+        guard streamId != app.playingLiveStreamID else { return }
         app.pendingLiveStreamID = streamId
     }
 

@@ -11,13 +11,13 @@ extension KeyedDecodingContainer {
     /// Int da Int, String, Double o Bool. `nil` se mancante o non convertibile.
     func flexInt(_ key: Key) -> Int? {
         if let v = try? decodeIfPresent(Int.self, forKey: key) { return v }
-        if let v = try? decodeIfPresent(Double.self, forKey: key) { return Int(v) }
+        if let v = try? decodeIfPresent(Double.self, forKey: key) { return flexSafeInt(v) }
         if let v = try? decodeIfPresent(Bool.self, forKey: key) { return v ? 1 : 0 }
         if let s = try? decodeIfPresent(String.self, forKey: key) {
             let t = s.trimmingCharacters(in: .whitespaces)
             if t.isEmpty || t.lowercased() == "null" { return nil }
             if let i = Int(t) { return i }
-            if let d = Double(t) { return Int(d) }
+            if let d = Double(t) { return flexSafeInt(d) }
         }
         return nil
     }
@@ -30,7 +30,7 @@ extension KeyedDecodingContainer {
         }
         if let v = try? decodeIfPresent(Int.self, forKey: key) { return String(v) }
         if let v = try? decodeIfPresent(Double.self, forKey: key) {
-            return v == v.rounded() ? String(Int(v)) : String(v)
+            return (v.isFinite && abs(v) < 9.0e18 && v == v.rounded()) ? String(Int(v)) : String(v)
         }
         if let v = try? decodeIfPresent(Bool.self, forKey: key) { return v ? "1" : "0" }
         return nil
@@ -52,6 +52,12 @@ extension KeyedDecodingContainer {
         guard let secs = flexInt(key), secs > 0 else { return nil }
         return Date(timeIntervalSince1970: TimeInterval(secs))
     }
+}
+
+/// Int(Double) va in crash con "nan", "inf" o numeri oltre Int.max: qui diventano `nil`.
+private func flexSafeInt(_ d: Double) -> Int? {
+    guard d.isFinite, abs(d) < 9.0e18 else { return nil }
+    return Int(d)
 }
 
 /// Decodifica Base64 → stringa UTF-8 (titoli/descrizioni EPG di Xtream).

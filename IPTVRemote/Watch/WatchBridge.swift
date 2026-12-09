@@ -69,7 +69,9 @@ final class WatchBridge: NSObject, ObservableObject {
     /// Costruisce e manda l'ultimo stato (canali + "ora in riproduzione").
     private func pushContext() async {
         guard let app, WCSession.isSupported(),
-              WCSession.default.activationState == .activated else { return }
+              WCSession.default.activationState == .activated,
+              // Senza Watch abbinato con l'app installata il contesto non serve a nessuno.
+              WCSession.default.isPaired, WCSession.default.isWatchAppInstalled else { return }
 
         let channels = await buildChannels(app: app)
         let remote = PlayerRemote.shared

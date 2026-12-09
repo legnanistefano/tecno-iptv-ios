@@ -87,6 +87,8 @@ struct MainTabView: View {
             }
             // Promemoria di un altro account: non aprire un canale a caso di quello attivo.
             guard scope == app.listScope else { return }
+            // Il canale del promemoria è già a schermo intero: resta com'è.
+            guard id != app.playingLiveStreamID else { return }
             tab = .live
             app.pendingLiveStreamID = id
         }

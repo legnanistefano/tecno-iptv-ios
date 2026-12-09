@@ -4,10 +4,15 @@ on:
   push:
     branches: [ main ]
   workflow_dispatch:
+    inputs:
+      runner:
+        description: "Runner macOS (es. macos-latest, macos-15-intel)"
+        required: false
+        default: "macos-latest"
 
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: ${{ inputs.runner || 'macos-latest' }}
     timeout-minutes: 40
     steps:
       - name: Checkout

@@ -610,11 +610,15 @@ extension PlatformSession {
     /// Foglio con le stagioni: aggiorna `m.season`.
     func chooseSeason(_ m: PTitleModel, tint: Color = .white, background: Color = Color(hex: 0x1c1f26),
                       picked: @escaping () -> Void = {}) {
+        // Se la scheda si aggiorna a foglio aperto, il tocco vale per la stagione che si leggeva.
+        let shown = m.seasons
         present(m.seasons.count > 6 ? [.medium, .large] : [.medium]) {
-            PChoices(title: "Stagioni", options: m.seasons.map { x -> (label: String, note: String?) in (label: x.label, note: PFmt.episodes(x.episodes.count)) },
-                     selected: m.seasons.firstIndex(where: { $0.number == m.season }), tint: tint,
+            PChoices(title: "Stagioni", options: shown.map { x -> (label: String, note: String?) in (label: x.label, note: PFmt.episodes(x.episodes.count)) },
+                     selected: shown.firstIndex(where: { $0.number == m.season }), tint: tint,
                      cross: id == .netflix, close: { self.closeSheet() }) { i in
-                self.closeSheet(); m.season = m.seasons[i].number; picked()
+                self.closeSheet()
+                guard m.seasons.contains(where: { $0.number == shown[i].number }) else { return }
+                m.season = shown[i].number; picked()
             }
             .background(background.ignoresSafeArea())
         }

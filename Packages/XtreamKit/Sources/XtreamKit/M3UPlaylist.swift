@@ -35,6 +35,8 @@ public struct M3UCatalog: Sendable {
     public let epgURL: URL?
     public let liveCount: Int
     public let vodCount: Int
+    /// Le serie ricostruite dalle puntate (nil se non sono state chieste).
+    public let series: M3USeriesData?
 }
 
 public enum M3UParser {
@@ -257,8 +259,8 @@ public enum M3UParser {
 
     private enum Kind { case live, movie, series }
 
-    /// "/movie/" → Film; "/series/" → Film (senza stagioni non si possono ricostruire
-    /// le serie); file video (.mp4, .mkv…) → Film; tutto il resto → canale live.
+    /// "/movie/" → Film; "/series/" → puntata di una serie; file video (.mp4, .mkv…) → Film
+    /// (o puntata, se il nome ha il codice "S01E02"); tutto il resto → canale live.
     private static func classify(_ path: String, ext: String?) -> Kind {
         if path.contains("/movie/") || path.contains("/movies/") { return .movie }
         if path.contains("/series/") { return .series }
@@ -276,10 +278,36 @@ public enum M3UParser {
         return String(h, radix: 16)
     }
 
-    /// Converte la playlist nel JSON di player_api.php (categorie + liste di Canali e Film).
+    /// Puntata di una serie? Vero per i link "/series/" e per i file video con "S01E02" nel nome.
+    public static func isEpisode(name: String, url: String) -> Bool {
+        let path = pathOf(url)
+        switch classify(path.lowercased(), ext: fileExtension(path)) {
+        case .live: return false
+        case .series: return true
+        case .movie: return M3UEpisodeName.parse(name, loose: false) != nil
+        }
+    }
+
+    /// Nome di una serie per i confronti: senza maiuscole, accenti e spazi doppi.
+    public static func seriesKey(_ name: String) -> String {
+        name.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: Locale(identifier: "it_IT"))
+            .lowercased().split(whereSeparator: { $0 == " " }).joined(separator: " ")
+    }
+
+    /// Id del pannello nel link di un film o di una puntata (".../series/utente/pass/123.mkv" → "123").
+    public static func panelID(_ url: String, kind: String) -> String? {
+        let parts = pathOf(url).split(separator: "/")
+        guard parts.count >= 4, parts[parts.count - 4].lowercased() == kind, let last = parts.last else { return nil }
+        let id = last.prefix { $0 != "." }
+        return !id.isEmpty && id.allSatisfy { $0.isASCII && $0.isNumber } ? String(id) : nil
+    }
+
+    /// Converte la playlist nel JSON di player_api.php (categorie + liste di Canali, Film e Serie).
     /// Id stabili: stream = hash del link, categoria = hash del nome del gruppo.
-    public static func catalog(from p: M3UPlaylist) throws -> M3UCatalog {
-        var liveCats = CategoryBuilder(), vodCats = CategoryBuilder()
+    /// `withSeries` falso: le puntate si saltano (le serie arrivano dal server).
+    public static func catalog(from p: M3UPlaylist, withSeries: Bool = true) throws -> M3UCatalog {
+        var liveCats = CategoryBuilder(), vodCats = CategoryBuilder(), seriesCats = CategoryBuilder()
+        var series = M3USeriesBuilder()
         var live: [LiveRow] = [], vod: [VODRow] = []
         var seenLive = Set<String>(), seenVOD = Set<String>()
         let noGroup = "Senza categoria"
@@ -296,9 +324,16 @@ public enum M3UParser {
                                     categoryId: liveCats.id(for: e.group ?? noGroup),
                                     num: e.channelNumber ?? live.count + 1, url: e.url))
             case .movie, .series:
+                let code = M3UEpisodeName.parse(e.name, loose: kind == .series)
+                let group = e.group ?? noGroup
+                // Serie dal pannello: una "puntata" che lui tiene fra i film non è nelle sue serie, resta un film.
+                if kind == .series || (code != nil && (withSeries || !path.lowercased().contains("/movie/"))) {
+                    if withSeries {
+                        series.add(e, id: id, ext: ext, code: code, group: group, categoryId: seriesCats.id(for: group))
+                    }
+                    continue
+                }
                 guard seenVOD.insert(id).inserted else { continue }
-                var group = e.group ?? noGroup
-                if kind == .series { group = "Serie · " + group }
                 vod.append(VODRow(streamId: id, name: e.name, icon: e.logo,
                                   categoryId: vodCats.id(for: group),
                                   containerExtension: ext, num: vod.count + 1, url: e.url))
@@ -312,7 +347,10 @@ public enum M3UParser {
                               vodStreams: try enc.encode(vod),
                               epgURL: p.epgURL,
                               liveCount: live.count,
-                              vodCount: vod.count)
+                              vodCount: vod.count,
+                              series: withSeries ? M3USeriesData(categories: try enc.encode(seriesCats.rows),
+                                                                 series: try enc.encode(series.rows()),
+                                                                 episodes: try series.archive()) : nil)
         } catch {
             throw XtreamError.playlist("Impossibile leggere la lista M3U")
         }
@@ -411,6 +449,8 @@ public final class M3ULinkStore: @unchecked Sendable {
         lock.lock()
         let s = links[id]
         lock.unlock()
-        return s.flatMap { URL(string: $0) }
+        // Le puntate non si registrano (sono centinaia di migliaia): si cercano nel loro archivio.
+        guard let s else { return M3UEpisodeStore.shared.url(for: id) }
+        return URL(string: s)
     }
 }

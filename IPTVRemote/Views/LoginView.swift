@@ -138,7 +138,7 @@ struct M3UFieldsSection: View {
         } header: {
             Text("Lista M3U")
         } footer: {
-            Text("Incolla il link della playlist .m3u o .m3u8 (vanno bene anche i link get.php?…&type=m3u_plus). I canali finiscono in Live TV, film e serie in Film.")
+            Text("Incolla il link della playlist .m3u o .m3u8 (vanno bene anche i link get.php?…&type=m3u_plus). I canali finiscono in Live TV, i film in Film, le serie con stagioni e puntate in Serie.")
         }
     }
 }

@@ -155,13 +155,21 @@ final class PlatformStore: ObservableObject {
         if platforms.isEmpty { loading = true }
         errorMessage = nil
         defer { if loadToken == token { loading = false } }
+        var seriesError: Error?
         do {
             try await rebuild(app: app, token: token, force: force)
             guard loadToken == token else { return }
             // I canali per ultimi: servono solo alle dirette e alla guida.
             app.ensureEPG()
             guard !force else { return }
-            if !app.isM3U {
+            if app.isM3U {
+                // Film e canali salvati si vedono già: le serie arrivano appena pronte.
+                if app.isStale(.series) {
+                    do { _ = try await app.seriesCatalog(force: true) } catch { seriesError = error }
+                    guard loadToken == token else { return }
+                    try await rebuild(app: app, token: token, force: false)
+                }
+            } else {
                 if app.isStale(.series) { _ = try? await app.seriesCatalog(force: true) }
                 if app.isStale(.vod) { _ = try? await app.vod(force: true) }
             }
@@ -169,6 +177,7 @@ final class PlatformStore: ObservableObject {
             if app.isStale(.live) { _ = try? await app.live(force: true) }
             guard loadToken == token else { return }
             try await rebuild(app: app, token: token, force: false)
+            if loadToken == token, platforms.isEmpty, let seriesError { errorMessage = errorText(seriesError) }
         } catch {
             if loadToken == token, platforms.isEmpty { errorMessage = errorText(error) }
         }
@@ -176,7 +185,14 @@ final class PlatformStore: ObservableObject {
 
     private func rebuild(app: AppState, token: UUID, force: Bool) async throws {
         let scope = app.listScope
-        let series = try await app.seriesCatalog(force: force)
+        let series: (cats: [XtreamCategory], items: [XtreamSeries])
+        if app.isM3U {
+            // Mai scaricate: non si fa aspettare chi ha già film e canali sul telefono (vedi `load`).
+            let known = force || app.catalogUpdated[.series] != nil
+            series = known ? ((try? await app.seriesCatalog(force: force)) ?? ([], [])) : ([], [])
+        } else {
+            series = try await app.seriesCatalog(force: force)
+        }
         let movies = try await app.vod(force: force)
         // Senza canali le piattaforme funzionano lo stesso.
         let live = try? await app.live(force: force)
@@ -210,6 +226,8 @@ final class PlatformStore: ObservableObject {
             let list = PlatformBuilder.build(ready)
             var index: [String: PTitle] = [:], owner: [String: PlatformID] = [:]
             for p in list { for t in p.titles where index[t.id] == nil { index[t.id] = t; owner[t.id] = p.id } }
+            // Preferiti e puntate viste possono essere legati a un'altra copia della stessa serie.
+            for p in list { for t in p.titles { for o in t.otherIDs where index["series:\(o)"] == nil { index["series:\(o)"] = t; owner["series:\(o)"] = p.id } } }
             var blocked = Set<String>()
             for s in ready.series where ready.skipSeries.contains(s.categoryId ?? "") { blocked.insert("series:\(s.seriesId)") }
             for m in ready.movies where ready.skipMovies.contains(m.categoryId ?? "") { blocked.insert("movie:\(m.streamId)") }
@@ -269,12 +287,13 @@ final class PlatformStore: ObservableObject {
 
     // MARK: La mia lista
 
-    func inList(_ t: PTitle, app: AppState) -> Bool { app.isFavorite(t.kind.rawValue, t.rawID) }
+    func inList(_ t: PTitle, app: AppState) -> Bool { t.rawIDs.contains { app.isFavorite(t.kind.rawValue, $0) } }
 
     /// true se dopo il tocco il titolo è nella lista.
     @discardableResult
     func toggleList(_ t: PTitle, app: AppState) -> Bool {
-        app.toggleFavorite(t.kind.rawValue, t.rawID)
+        let saved = t.rawIDs.filter { app.isFavorite(t.kind.rawValue, $0) }
+        for id in saved.isEmpty ? [t.rawID] : saved { app.toggleFavorite(t.kind.rawValue, id) }
         listOrder.removeAll { $0 == t.id }
         let on = inList(t, app: app)
         if on { listOrder.insert(t.id, at: 0) }
@@ -287,7 +306,7 @@ final class PlatformStore: ObservableObject {
     func list(app: AppState, platform: PlatformID? = nil) -> [PTitle] {
         let pos = Dictionary(listOrder.enumerated().map { ($0.element, $0.offset) }, uniquingKeysWith: { a, _ in a })
         let own = platform.flatMap { data($0) }.map { Set($0.titles.map { $0.id }) }
-        return app.favorites.compactMap { index[$0] }
+        return Set(app.favorites.compactMap { index[$0] })
             .filter { own?.contains($0.id) ?? true }
             .sorted { a, b in
                 let x = pos[a.id] ?? Int.max, y = pos[b.id] ?? Int.max
@@ -341,6 +360,19 @@ final class PlatformStore: ObservableObject {
         Self.write(refs, serverKey("episodes"))
     }
 
+    /// Puntate note senza la successiva (portate qui da una versione di prima): ora si conosce.
+    func link(_ all: [PEpisode], of t: PTitle) {
+        var list: [(key: String, ref: EpRef)] = []
+        for (i, e) in all.enumerated().dropLast() {
+            guard var r = refs[e.key], r.next == nil else { continue }
+            let after = all[i + 1]
+            r.next = after.key
+            list.append((key: e.key, ref: r))
+            if refs[after.key] == nil { list.append((key: after.key, ref: PLauncher.ref(after, t))) }
+        }
+        if !list.isEmpty { note(list) }
+    }
+
     // MARK: Continua a guardare
 
     private struct ResumeCache {
@@ -359,8 +391,8 @@ final class PlatformStore: ObservableObject {
             if m.kind == "movie" {
                 guard let t = index[k], app.resumePosition(k) >= 30, !app.isWatched(k) else { continue }
                 c.byID[k] = PResume(title: t, key: k, ref: nil, seconds: m.seconds, duration: m.duration, date: m.updatedAt)
-            } else if let r = refs[k] {
-                bySeries["series:\(r.seriesID)", default: []].append((key: k, ref: r, meta: m))
+            } else if let r = refs[k], let t = index["series:\(r.seriesID)"] {
+                bySeries[t.id, default: []].append((key: k, ref: r, meta: m))
             }
         }
         for (id, list) in bySeries {
@@ -425,7 +457,7 @@ final class PlatformStore: ObservableObject {
     /// Prima puntata scaricata (e non vista) di una serie, per quando la rete manca.
     func firstDownloaded(of t: PTitle, app: AppState) -> String? {
         let keys: [String] = refs
-            .filter { $0.value.seriesID == t.rawID && DownloadManager.shared.localURL(for: $0.key) != nil }
+            .filter { t.rawIDs.contains($0.value.seriesID) && DownloadManager.shared.localURL(for: $0.key) != nil }
             .sorted { a, b in (a.value.season, a.value.number) < (b.value.season, b.value.number) }
             .map { $0.key }
         return keys.first { !app.isWatched($0) } ?? keys.first
@@ -482,7 +514,14 @@ struct PSeason: Identifiable, Equatable {
 final class PTitleModel: ObservableObject {
     @Published private(set) var title: PTitle
     @Published private(set) var info: XtreamMediaDetails?
-    @Published private(set) var seasons: [PSeason] = []
+    @Published private(set) var seasons: [PSeason] = [] {
+        didSet {
+            allEpisodes = seasons.flatMap { $0.episodes }
+            byKey = Dictionary(allEpisodes.map { ($0.key, $0) }, uniquingKeysWith: { a, _ in a })
+        }
+    }
+    private(set) var allEpisodes: [PEpisode] = []
+    private var byKey: [String: PEpisode] = [:]
     /// Stagione mostrata nella scheda.
     @Published var season = 1
     @Published private(set) var loading = false
@@ -526,10 +565,9 @@ final class PTitleModel: ObservableObject {
     /// Film: durata; serie: durata media di una puntata.
     var minutes: Int? { info?.durationSecs.map { max(1, $0 / 60) } }
 
-    var allEpisodes: [PEpisode] { seasons.flatMap { $0.episodes } }
     /// Puntate della stagione scelta.
     var episodes: [PEpisode] { seasons.first { $0.number == season }?.episodes ?? [] }
-    func episode(key: String) -> PEpisode? { allEpisodes.first { $0.key == key } }
+    func episode(key: String) -> PEpisode? { byKey[key] }
 
     /// Si può chiamare quante volte si vuole: una sola richiesta per volta.
     func load(app: AppState, force: Bool = false) async {
@@ -537,16 +575,26 @@ final class PTitleModel: ObservableObject {
         let quiet = loaded && !force
         if let task { await task.value; return }
         guard let client = app.client else { if !quiet { errorMessage = "Non sei collegato" }; return }
-        // Le liste M3U non hanno schede da chiedere: basta quello che c'è già.
-        if client.isM3U, !title.isSeries { loaded = true; stale = false; return }
-        let start = PlatformStore.shared.resume(of: title, app: app)?.ref?.season
+        // I film delle liste M3U senza pannello non hanno schede da chiedere: basta quello che c'è già.
+        if !title.isSeries, !client.hasMovieInfo(streamId: title.rawID) { loaded = true; stale = false; return }
         let t = Task { @MainActor in
             if !quiet { loading = true; errorMessage = nil }
             defer { if !quiet { loading = false }; task = nil }
             do {
+                var incomplete = false
                 if title.isSeries {
+                    // Le altre copie della serie insieme alla principale: a volte ognuna ha stagioni diverse.
+                    let copies = title.otherIDs.map { (id: $0, whole: false) } + title.elsewhere.map { (id: $0, whole: true) }
+                    let more = copies.map { c in Task { try? await client.seriesInfo(seriesId: c.id) } }
                     let i = try await client.seriesInfo(seriesId: title.rawID)
-                    let fresh = Self.seasons(i)
+                    var fresh = Self.seasons(i), missing = false
+                    for (n, x) in more.enumerated() {
+                        guard let info = await x.value else { missing = true; continue }
+                        fresh = Self.merge(fresh, Self.seasons(info), wholeSeasons: copies[n].whole)
+                    }
+                    // Una copia non ha risposto: le stagioni che si vedevano già restano.
+                    if missing { fresh = Self.merge(fresh, seasons, wholeSeasons: false) }
+                    incomplete = missing
                     // Risposta vuota (server carico): meglio la scheda di prima, si riprova alla prossima apertura.
                     info = i.details ?? info
                     if fresh.isEmpty {
@@ -554,6 +602,8 @@ final class PTitleModel: ObservableObject {
                         return
                     }
                     seasons = fresh
+                    PlatformStore.shared.link(allEpisodes, of: title)
+                    let start = PlatformStore.shared.resume(of: title, app: app)?.ref?.season
                     if !seasons.contains(where: { $0.number == season }) || !loaded {
                         let first = seasons.first(where: { $0.number > 0 }) ?? seasons.first
                         let resumed = seasons.first(where: { $0.number == start })
@@ -564,13 +614,27 @@ final class PTitleModel: ObservableObject {
                     info = i.details ?? info
                     movieExt = i.containerExtension ?? movieExt
                 }
-                loaded = true; stale = false
+                // Incompleta: alla prossima apertura si riprova da sola, senza far sparire quello che c'è.
+                loaded = true; stale = incomplete
             } catch {
                 if !quiet { errorMessage = errorText(error) }
             }
         }
         task = t
         await t.value
+    }
+
+    /// Aggiunge a `a` le puntate di `b` che non ha (con `wholeSeasons` solo le stagioni che mancano del tutto).
+    private static func merge(_ a: [PSeason], _ b: [PSeason], wholeSeasons: Bool) -> [PSeason] {
+        var by = Dictionary(a.map { ($0.number, $0.episodes) }, uniquingKeysWith: { x, _ in x })
+        for s in b {
+            guard let have = by[s.number] else { by[s.number] = s.episodes; continue }
+            if wholeSeasons { continue }
+            let numbers = Set(have.map { $0.number })
+            let new = s.episodes.filter { !numbers.contains($0.number) }
+            if !new.isEmpty { by[s.number] = (have + new).sorted { $0.number < $1.number } }
+        }
+        return by.keys.sorted().map { PSeason(number: $0, episodes: by[$0] ?? []) }
     }
 
     private static func seasons(_ info: XtreamSeriesInfo) -> [PSeason] {
@@ -742,7 +806,11 @@ enum PLauncher {
 
     /// Quale puntata far partire: quella lasciata a metà (o la successiva), altrimenti la prima.
     static func target(_ t: PTitle, app: AppState, model: PTitleModel) -> PEpisode? {
-        if let r = PlatformStore.shared.resume(of: t, app: app), let e = model.episode(key: r.key) { return e }
+        if let r = PlatformStore.shared.resume(of: t, app: app) {
+            if let e = model.episode(key: r.key) { return e }
+            // Iniziata da un'altra copia della stessa serie: vale la stessa puntata di questa.
+            if let x = r.ref, let e = model.allEpisodes.first(where: { $0.season == x.season && $0.number == x.number }) { return e }
+        }
         return model.seasons.first { $0.number > 0 }?.episodes.first ?? model.allEpisodes.first
     }
 }

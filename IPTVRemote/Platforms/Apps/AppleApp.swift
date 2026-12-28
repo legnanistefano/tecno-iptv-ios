@@ -68,7 +68,7 @@ enum AppleApp: PlatformApp {
 
 // MARK: - testi
 
-private func topName(_ d: PlatformData) -> String { d.movies.isEmpty ? "Top 10 serie TV per voto" : "Top 10 per voto" }
+private func topName(_ d: PlatformData) -> String { !d.ranked ? "In evidenza" : d.movies.isEmpty ? "Top 10 serie TV per voto" : "Top 10 per voto" }
 private func allName(_ d: PlatformData) -> String { d.movies.isEmpty ? "Tutte le serie" : "Tutti i titoli" }
 /// "Serie TV · Dramma · Avventura"
 private func kindLine(_ t: PTitle, _ genres: [String]? = nil) -> String {
@@ -690,7 +690,7 @@ private struct TVTab: View {
         Sized { size in
             Stage(s: s, tab: "tv", hard: Hero.limit(size)) { EmptyView() } content: {
                 ZStack(alignment: .top) {
-                    Hero(s: s, tab: "tv", titles: Array(s.data.top10.prefix(8)), size: size) { _, i in (tag: nil, text: "N. \(i + 1) per voto su Apple TV") }
+                    Hero(s: s, tab: "tv", titles: Array(s.data.top10.prefix(8)), size: size) { _, i in (tag: nil, text: s.data.ranked ? "N. \(i + 1) per voto su Apple TV" : "In evidenza su Apple TV") }
                     BigHead(s: s, title: "Apple TV")
                 }
                 rows(size)

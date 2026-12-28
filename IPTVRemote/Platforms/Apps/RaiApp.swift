@@ -103,6 +103,7 @@ private struct Cat: Identifiable {
         }
     }
     func isEmpty(_ d: PlatformData) -> Bool {
+        if case .best = source, !d.ranked { return true }
         guard case .genres(let g) = source else { return d.titles.isEmpty }
         return !d.titles.contains { t in t.genres.contains { g.contains($0) } }
     }
@@ -581,7 +582,7 @@ private struct Headline: View {
     private var kick: String? {
         let t = m.title
         if t.isNew { return t.isSeries ? "Aggiunta di recente" : "Aggiunto di recente" }
-        return s.data.top10.contains(t) ? (t.isSeries ? "Tra le serie più votate" : "Tra i più votati") : nil
+        return s.data.ranked && s.data.top10.contains(t) ? (t.isSeries ? "Tra le serie più votate" : "Tra i più votati") : nil
     }
     private var facts: [String] {
         let seasons = m.seasons.filter { $0.number > 0 }.count
@@ -711,7 +712,7 @@ private struct HomeTab: View {
             Shelf(title: "Continua a guardare") { ForEach(res) { ResumeCard(s: s, r: $0) } }
         }
         if best.count > 2 {
-            Shelf(title: s.data.movies.isEmpty ? "Top 10 serie" : "Top 10") {
+            Shelf(title: !s.data.ranked ? "In evidenza" : s.data.movies.isEmpty ? "Top 10 serie" : "Top 10") {
                 ForEach(Array(best.enumerated()), id: \.element.id) { i, t in Ranked(s: s, t: t, number: i + 1) }
             }
         }
@@ -1161,7 +1162,7 @@ private struct FindTab: View {
 
     private var explore: some View {
         VStack(spacing: 0) {
-            Posters(s: s, title: "I più votati", titles: s.data.top10, big: true, top: 14)
+            Posters(s: s, title: s.data.ranked ? "I più votati" : "In evidenza", titles: s.data.top10, big: true, top: 14)
             SmallTitle("Esplora per")
             Tiles(s: s, cats: Cat.list(s.data), inset: 9)
         }

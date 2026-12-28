@@ -430,7 +430,7 @@ private struct TimHomeTab: View {
     private var tiles: some View {
         PLine(spacing: TimLook.gap, inset: TimLook.inset) {
             TimTile(name: "I miei contenuti", action: { s.push(.page("list")) }) { TimClap() }
-            if let t = s.data.titles.first(where: { $0.backdrop != nil }) {
+            if let t = s.data.titles.first(where: { $0.backdrop != nil }) ?? s.data.titles.first {
                 TimTile(name: "Serie", action: { s.go("serie") }) { PArt(title: t, shape: .wide, showName: false) }
             }
             ForEach(genres) { g in
@@ -520,6 +520,10 @@ private struct TimSeriesTab: View {
                 TimPosters(s: s, name: "Gialli e thriller", titles: s.data.titles(inAny: timMystery))
                 if !s.data.genres.isEmpty {
                     TimLine(title: "Generi") { ForEach(s.data.genres) { tile($0) } }
+                }
+                if !s.data.series.isEmpty {
+                    TimTitleText(text: "Tutte le serie")
+                    TimGrid3(s: s, titles: s.data.series)
                 }
             }
         }
@@ -1040,7 +1044,7 @@ private struct TimTitlePage: View {
                 ForEach(m.seasons) { x in
                     let on = x.number == m.season
                     Button { m.season = x.number } label: {
-                        Text(x.number == 0 ? "Extra" : "S\(x.number)").font(.system(size: 15, weight: .bold)).foregroundStyle(on ? TimLook.bg : .white)
+                        Text(verbatim: x.number == 0 ? "Extra" : "S\(x.number)").font(.system(size: 15, weight: .bold)).foregroundStyle(on ? TimLook.bg : .white)
                             .frame(width: 69, height: 44).background(on ? TimLook.cyan : TimLook.button, in: RoundedRectangle(cornerRadius: 2))
                     }
                     .buttonStyle(PPress()).accessibilityLabel(x.label).accessibilityAddTraits(on ? .isSelected : [])

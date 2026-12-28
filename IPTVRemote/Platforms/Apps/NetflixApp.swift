@@ -263,7 +263,7 @@ private struct PlayRing: View {
 }
 
 /// L'etichetta «TOP 10» sta solo sui primi quattro per voto, come nel prototipo.
-@MainActor private func isTop(_ s: PlatformSession, _ t: PTitle) -> Bool { s.data.top10.prefix(4).contains(t) }
+@MainActor private func isTop(_ s: PlatformSession, _ t: PTitle) -> Bool { s.data.ranked && s.data.top10.prefix(4).contains(t) }
 
 private struct Cover: View {
     @ObservedObject var s: PlatformSession
@@ -466,7 +466,8 @@ private struct Rows {
         love = Array(order.lazy.filter { !skip.contains($0.id) }.prefix(24))
         fresh = Array(list.prefix(20))
         genres = kind == "Film" ? [] : Array(d.genres.prefix(4))
-        all = kind.isEmpty ? [] : list
+        // Senza film non c'è il filtro «Serie»: l'elenco completo sta in Home.
+        all = kind.isEmpty ? (d.movies.isEmpty ? d.series : []) : list
     }
 }
 
@@ -538,8 +539,9 @@ private struct HomeTab: View {
         if let first = res.first(where: { !$0.title.genres.isEmpty }) { Because(s: s, t: first.title) }
         PosterLine(s: s, title: "Pensiamo che ti piaceranno", icon: "netflix-love", titles: Array(rows.love.filter { !started.contains($0.id) }.prefix(12)))
         PosterLine(s: s, title: "Novità su Netflix", titles: rows.fresh)
+        if kind.isEmpty, s.data.genres.isEmpty { PosterLine(s: s, title: "Serie", titles: Array(s.data.series.prefix(20))) }
         ForEach(rows.genres) { g in PosterLine(s: s, title: g.name, titles: Array(g.titles.prefix(20))) }
-        PosterLine(s: s, title: "I voti più alti", titles: rows.top)
+        PosterLine(s: s, title: s.data.ranked ? "I voti più alti" : "In evidenza", titles: rows.top)
         if !rows.all.isEmpty {
             RowTitle(title: kind == "Film" ? "Tutti i film" : "Tutte le serie")
             PosterGrid(s: s, titles: rows.all)
@@ -622,7 +624,7 @@ private struct NewsTab: View {
                 Chips {
                     Chip(first: true, action: { jump(r, "a") }) { Text("Aggiunti di recente") }
                     if !series.isEmpty { Chip(action: { jump(r, "b") }) { Text("Nuovi episodi") } }
-                    Chip(action: { jump(r, "c") }) { Text("Top 10") }
+                    Chip(action: { jump(r, "c") }) { Text(s.data.ranked ? "Top 10" : "In evidenza") }
                 }
                 mark("a")
                 PosterLine(s: s, title: "Aggiunti di recente", titles: s.data.recent)
@@ -632,7 +634,7 @@ private struct NewsTab: View {
                     ForEach(series) { t in Item(s: s, t: t, note: about(t), plain: true) { PlayRing(label: "Riproduci \(t.name)") { s.play(t) } } }
                 }
                 mark("c")
-                RowTitle(title: "Top 10 per voto")
+                RowTitle(title: s.data.ranked ? "Top 10 per voto" : "In evidenza")
                 ForEach(Array(s.data.top10.enumerated()), id: \.element.id) { i, t in
                     Item(s: s, t: t, num: i + 1, note: PFmt.join([kindName(t), PFmt.rating(t.rating).map { "voto \($0)" }], ", "), plain: true) {
                         PlayRing(label: "Riproduci \(t.name)") { s.play(t) }

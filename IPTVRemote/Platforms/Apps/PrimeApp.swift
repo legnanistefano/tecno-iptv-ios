@@ -447,9 +447,11 @@ private struct HomeTab: View {
             }
             VStack(alignment: .leading, spacing: 7) {
                 HStack(spacing: 7) {
-                    Text("TOP 10").font(.system(size: 11, weight: .bold)).foregroundStyle(.black).padding(.horizontal, 6).padding(.vertical, 2)
-                        .background(Color.white, in: RoundedRectangle(cornerRadius: 3))
-                    Text("Tra le più votate").font(.system(size: 13, weight: .semibold)).foregroundStyle(Color(hex: 0x56e08f))
+                    if s.data.ranked {
+                        Text("TOP 10").font(.system(size: 11, weight: .bold)).foregroundStyle(.black).padding(.horizontal, 6).padding(.vertical, 2)
+                            .background(Color.white, in: RoundedRectangle(cornerRadius: 3))
+                    }
+                    Text(s.data.ranked ? "Tra le più votate" : "In evidenza").font(.system(size: 13, weight: .semibold)).foregroundStyle(Color(hex: 0x56e08f))
                 }
                 Included()
             }
@@ -459,7 +461,7 @@ private struct HomeTab: View {
         if !res.isEmpty {
             Line(title: "Continua a guardare") { ForEach(res) { r in ResumeCard(s: s, r: r) } }
         }
-        if best.count > 2 {
+        if best.count > 2, s.data.ranked {
             Line(title: s.data.movies.isEmpty ? "Le 10 serie con il voto più alto" : "I 10 titoli con il voto più alto") {
                 ForEach(Array(best.enumerated()), id: \.element.id) { i, t in
                     Ranked(s: s, t: t, number: i + 1)
@@ -476,6 +478,7 @@ private struct HomeTab: View {
             // La Home resta aperta, con il filtro su quel genere.
             Line(title: g.name, action: { filter = "Serie TV"; genre = g.name }) { ForEach(g.titles.prefix(20)) { Card(s: s, t: $0) } }
         }
+        if filter == "Serie TV" { grid(s.data.series, "Tutte le serie") }
     }
     private func grid(_ l: [PTitle], _ name: String) -> some View {
         VStack(alignment: .leading, spacing: 9) {
@@ -647,7 +650,7 @@ private struct DownloadTab: View {
                             if editing {
                                 PIconButton("ban", "Elimina") { s.askDelete(g.items.map { $0.item }, name: g.title.name) }.foregroundStyle(Color(hex: 0xff6b6b)).padding(.leading, 8)
                             }
-                            Row(s: s, t: g.title, title: g.season.map { "\(g.title.name) - Stagione \($0)" },
+                            Row(s: s, t: g.title, title: g.season.map { "\(g.title.name) - \($0 == 0 ? "Speciali" : "Stagione \($0)")" },
                                 note: g.season == nil ? PFmt.join([g.items.first?.stateLabel, s.downloads.formatBytes(g.bytes)])
                                     : PFmt.join([PFmt.episodes(g.items.count), s.downloads.formatBytes(g.bytes)])) {
                                     s.present([.medium, .large]) { GroupSheet(s: s, id: g.id) }
@@ -684,7 +687,7 @@ private struct GroupSheet: View {
         ScrollView {
             if let g = s.downloadGroups.first(where: { $0.id == id }) {
                 VStack(alignment: .leading, spacing: 0) {
-                    Text(PFmt.join([g.title.name, g.season.map { "Stagione \($0)" }], " - ")).font(.system(size: 19, weight: .bold))
+                    Text(PFmt.join([g.title.name, g.season.map { $0 == 0 ? "Speciali" : "Stagione \($0)" }], " - ")).font(.system(size: 19, weight: .bold))
                         .padding(.horizontal, 20).padding(.top, 26).padding(.bottom, 10)
                     ForEach(g.items) { d in
                         HStack(spacing: 14) {
@@ -749,7 +752,7 @@ private struct FindTab: View {
             title("Altro da esplorare")
             link("Serie aggiunte di recente") { s.push(.grid("Serie aggiunte di recente", Array(s.data.series.prefix(20)))) }
             link("Video da scaricare") { s.push(.grid("Video da scaricare", s.data.titles)) }
-            link("I voti più alti") { s.push(.grid("I voti più alti", s.data.top10)) }
+            if s.data.ranked { link("I voti più alti") { s.push(.grid("I voti più alti", s.data.top10)) } }
             if !s.data.genres.isEmpty {
                 title("Generi")
                 LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible())], spacing: 12) {
@@ -877,7 +880,7 @@ private struct TitlePage: View {
 
     @ViewBuilder private var info: some View {
         let r = resumeHere
-        let rank = s.data.top10.firstIndex(of: t)
+        let rank = s.data.ranked ? s.data.top10.firstIndex(of: t) : nil
         if let rank { Text("N. \(rank + 1) tra le più votate").font(.system(size: 13)).foregroundStyle(Look.mute) }
         else if t.isNew { Text(t.isSeries ? "Aggiunta di recente" : "Aggiunto di recente").font(.system(size: 13)).foregroundStyle(Look.mute) }
         Text(t.name).font(.system(size: 30, weight: .heavy)).lineLimit(3).minimumScaleFactor(0.7).padding(.top, 8).padding(.bottom, 10)

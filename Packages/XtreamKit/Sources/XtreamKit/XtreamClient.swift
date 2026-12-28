@@ -92,6 +92,11 @@ public actor XtreamClient {
     private var playlistCache: (date: Date, catalog: M3UCatalog)?
     private var playlistTask: Task<M3UCatalog, Error>?
     private var playlistReleaseTask: Task<Void, Never>?
+    /// Il server dà le serie complete? nil = non ancora provato.
+    private var serverSeries: Bool?
+    /// Liste M3U prese da un pannello (get.php?username=…&password=…): lo stesso server dà anche
+    /// stagioni, trame e immagini, che nella playlist non ci sono. nil per tutte le altre liste.
+    private nonisolated let panel: XtreamClient?
     /// Guida XMLTV indicata nell'intestazione della playlist (url-tvg / x-tvg-url).
     public private(set) var playlistEPGURL: URL?
 
@@ -108,6 +113,29 @@ public actor XtreamClient {
         self.liveFormat = liveFormat
         self.session = session
         self.serverTimeZone = serverTimeZone
+        self.panel = Self.panelAccount(account).map { XtreamClient(account: $0, liveFormat: liveFormat, session: session) }
+    }
+
+    /// Accesso al pannello contenuto nel link della lista, se c'è:
+    /// ".../get.php?username=…&password=…" oppure ".../playlist/utente/password/m3u_plus".
+    static func panelAccount(_ account: XtreamAccount) -> XtreamAccount? {
+        guard let raw = account.playlistURL, let url = M3UParser.normalizedURL(raw),
+              var c = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
+        var parts = c.path.split(separator: "/").map(String.init)
+        let user: String, pass: String
+        if parts.last?.lowercased() == "get.php" {
+            func value(_ n: String) -> String { c.queryItems?.first { $0.name.lowercased() == n }?.value ?? "" }
+            user = value("username"); pass = value("password")
+            parts.removeLast()
+        } else if let i = parts.firstIndex(where: { $0.lowercased() == "playlist" }), parts.count >= i + 3 {
+            user = parts[i + 1]; pass = parts[i + 2]
+            parts.removeSubrange(i...)
+        } else { return nil }
+        guard !user.isEmpty, !pass.isEmpty else { return nil }
+        c.path = parts.isEmpty ? "" : "/" + parts.joined(separator: "/")
+        c.query = nil; c.fragment = nil
+        c.scheme = c.scheme?.lowercased()
+        return c.string.map { XtreamAccount(server: $0, username: user, password: pass) }
     }
 
     /// Imposta il fuso del server conosciuto (nil = lascia quello attuale).
@@ -134,6 +162,8 @@ public actor XtreamClient {
         if !action.isEmpty { items.append(URLQueryItem(name: "action", value: action)) }
         for (k, v) in params { items.append(URLQueryItem(name: k, value: v)) }
         comps.queryItems = items
+        // Un "+" nella password altrimenti arriva al server come spazio.
+        comps.percentEncodedQuery = comps.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
         return comps.url
     }
 
@@ -141,14 +171,14 @@ public actor XtreamClient {
 
     /// Risposta grezza (JSON) di player_api.php: l'app la salva su disco così le
     /// liste si aprono subito al riavvio, e la decodifica con gli stessi modelli.
-    public func rawData(action: String, params: [String: String] = [:]) async throws -> Data {
+    public func rawData(action: String, params: [String: String] = [:], timeout: TimeInterval? = nil) async throws -> Data {
         if isM3U { return try await m3uRawData(action: action) }
         guard let url = apiURL(action, params) else { throw XtreamError.badURL }
         let data: Data, response: URLResponse
         // Timeout proprio (URLSession.shared aspetterebbe 60 s): il login/stato risponde
         // in fretta o non risponde; le liste complete possono essere grandi.
         var req = URLRequest(url: url)
-        req.timeoutInterval = action.isEmpty ? 15 : 45
+        req.timeoutInterval = timeout ?? (action.isEmpty ? 15 : 45)
         do { (data, response) = try await session.data(for: req) }
         catch { throw XtreamError.transport(error) }
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
@@ -223,11 +253,33 @@ public actor XtreamClient {
     // MARK: - 4. dettaglio serie
 
     public func seriesInfo(seriesId: String) async throws -> XtreamSeriesInfo {
-        try await get(XtreamSeriesInfo.self, action: "get_series_info", params: ["series_id": seriesId])
+        if isM3U {
+            // Id "s…" = serie ricostruita dalla playlist; gli altri sono del pannello.
+            if let d = M3UEpisodeStore.shared.info(seriesId) {
+                do { return try JSONDecoder().decode(XtreamSeriesInfo.self, from: d) }
+                catch { throw XtreamError.decoding(error) }
+            }
+            guard let panel, !seriesId.hasPrefix("s") else {
+                throw XtreamError.playlist("Puntate non trovate: aggiorna la lista")
+            }
+            return try await panel.seriesInfo(seriesId: seriesId)
+        }
+        return try await get(XtreamSeriesInfo.self, action: "get_series_info", params: ["series_id": seriesId])
+    }
+
+    /// Vero se la scheda del film si può chiedere (sempre, tranne che per le liste M3U senza pannello).
+    public nonisolated func hasMovieInfo(streamId: String) -> Bool { !isM3U || panelMovieID(streamId) != nil }
+    private nonisolated func panelMovieID(_ id: String) -> String? {
+        guard panel != nil, let u = M3ULinkStore.shared.url(for: id) else { return nil }
+        return M3UParser.panelID(u.absoluteString, kind: "movie")
     }
 
     public func vodInfo(streamId: String) async throws -> XtreamVODInfo {
-        try await get(XtreamVODInfo.self, action: "get_vod_info", params: ["vod_id": streamId])
+        if isM3U {
+            guard let panel, let id = panelMovieID(streamId) else { throw XtreamError.playlist("Non disponibile con le liste M3U") }
+            return try await panel.vodInfo(streamId: id)
+        }
+        return try await get(XtreamVODInfo.self, action: "get_vod_info", params: ["vod_id": streamId])
     }
 
     // MARK: - 5. URL di riproduzione
@@ -250,7 +302,11 @@ public actor XtreamClient {
         return URL(string: streamBase("movie") + streamId + "." + (ext ?? "mp4"))
     }
     public nonisolated func seriesURL(episodeId: String, ext: String?) -> URL? {
-        if isM3U { return M3ULinkStore.shared.url(for: episodeId) }
+        if isM3U {
+            // "m…" = puntata della playlist; gli id del pannello sono numeri.
+            if let panel, !episodeId.hasPrefix("m") { return panel.seriesURL(episodeId: episodeId, ext: ext) }
+            return M3ULinkStore.shared.url(for: episodeId)
+        }
         return URL(string: streamBase("series") + episodeId + "." + (ext ?? "mp4"))
     }
 
@@ -334,9 +390,12 @@ extension XtreamClient {
             guard let raw = account.playlistURL, let url = M3UParser.normalizedURL(raw) else {
                 throw XtreamError.playlist("Indirizzo della lista M3U non valido")
             }
-            let s = session
+            let s = session, panel = self.panel, known = serverSeries
             t = Task.detached(priority: .userInitiated) {
-                try await XtreamClient.fetchPlaylist(url: url, session: s)
+                // Mentre la lista si scarica si vede se le serie le dà il server: in quel caso
+                // le puntate della playlist (anche 250.000) non servono.
+                let server = Task { await XtreamClient.givesSeries(panel, known: known) }
+                return try await XtreamClient.fetchPlaylist(url: url, session: s) { await !server.value }
             }
             playlistTask = t
         }
@@ -369,11 +428,53 @@ extension XtreamClient {
 
     private func releasePlaylist() { playlistCache = nil }
 
+    /// Una risposta di player_api.php che contiene almeno una voce ("[]" o un errore = no).
+    private static func hasRows(_ d: Data) -> Bool {
+        let head = d.prefix(64).filter { $0 > 0x20 }
+        return head.first == UInt8(ascii: "[") && head.dropFirst().first == UInt8(ascii: "{")
+    }
+    private static func givesSeries(_ panel: XtreamClient?, known: Bool?) async -> Bool {
+        guard let panel else { return false }
+        if let known { return known }
+        guard let d = try? await panel.rawData(action: "get_series_categories", timeout: 15) else { return false }
+        return hasRows(d)
+    }
+
+    /// Le serie di una lista M3U: dal pannello, se il link è il suo (stagioni, trame, immagini),
+    /// altrimenti ricostruite dalle puntate della playlist. `onlyServer`: quelle salvate vengono dal
+    /// pannello, quindi un suo errore passeggero non le sostituisce con quelle, più povere, della playlist.
+    public func m3uSeries(onlyServer: Bool) async throws -> M3USeriesData {
+        if let panel {
+            do {
+                func ask() async throws -> (Data, Data) {
+                    async let a = panel.rawData(action: "get_series_categories")
+                    async let b = panel.rawData(action: "get_series")
+                    return try await (a, b)
+                }
+                var got = try? await ask()
+                if got == nil, !Task.isCancelled {
+                    // Un inciampo passeggero non deve far ripiegare sulla playlist: gli id sarebbero altri.
+                    try await Task.sleep(nanoseconds: 2_000_000_000)
+                    got = try await ask()
+                }
+                guard let (cats, items) = got else { throw CancellationError() }
+                guard Self.hasRows(cats), Self.hasRows(items) else { throw XtreamError.playlist("Il server non dà le serie") }
+                serverSeries = true
+                return M3USeriesData(categories: cats, series: items, episodes: nil)
+            } catch {
+                if onlyServer || Task.isCancelled { throw error }
+                serverSeries = false
+            }
+        }
+        if let s = try await m3uCatalog().series { return s }
+        // La playlist in memoria era stata letta senza puntate.
+        guard let s = try await m3uCatalog(maxAge: 0).series else { throw XtreamError.playlist("Impossibile leggere le serie della lista") }
+        return s
+    }
+
     /// Stesse risposte di player_api.php, ricavate dalla playlist.
     private func m3uRawData(action: String) async throws -> Data {
         switch action {
-        case "get_series_categories", "get_series":
-            return Data("[]".utf8)   // le serie delle liste M3U stanno fra i Film
         case "get_live_categories": return try await m3uCatalog().liveCategories
         case "get_live_streams": return try await m3uCatalog().liveStreams
         case "get_vod_categories": return try await m3uCatalog().vodCategories
@@ -384,7 +485,8 @@ extension XtreamClient {
     }
 
     /// Scarica la playlist su file e la legge fuori dal main thread.
-    static func fetchPlaylist(url: URL, session: URLSession) async throws -> M3UCatalog {
+    static func fetchPlaylist(url: URL, session: URLSession,
+                              withSeries: @Sendable () async -> Bool = { true }) async throws -> M3UCatalog {
         var req = URLRequest(url: url)
         req.timeoutInterval = 90
         let tmp: URL, response: URLResponse
@@ -405,7 +507,7 @@ extension XtreamClient {
         guard !playlist.entries.isEmpty else {
             throw XtreamError.playlist("La lista M3U è vuota o non valida: controlla il link")
         }
-        return try M3UParser.catalog(from: playlist)
+        return try M3UParser.catalog(from: playlist, withSeries: await withSeries())
     }
 }
 

@@ -81,6 +81,12 @@ struct PTitle: Identifiable, Hashable, Sendable {
     let movie: XtreamVODStream?
     /// Testo per la ricerca, minuscolo e senza accenti.
     let searchKey: String
+    /// Altre copie della stessa serie nella piattaforma: il fornitore a volte ci mette stagioni diverse.
+    var otherIDs: [String] = []
+    /// Serie con lo stesso nome in altre cartelle: da lì si prendono solo le stagioni che mancano del tutto.
+    var elsewhere: [String] = []
+    /// Tutti gli id di questa piattaforma, il principale per primo.
+    var rawIDs: [String] { [rawID] + otherIDs }
 
     var isSeries: Bool { kind == .series }
     static func == (a: PTitle, b: PTitle) -> Bool { a.id == b.id }
@@ -123,6 +129,8 @@ struct PlatformData: Identifiable, Sendable {
     /// I 10 voti più alti (fra i titoli con immagini e trama).
     var top10: [PTitle]
     var channels: [PChannel]
+    /// Falso se il fornitore non dà nessun voto: allora non si può parlare di classifica.
+    var ranked: Bool { top10.contains { $0.rating > 0 } }
 
     var series: [PTitle] { titles.filter { $0.isSeries } }
     var movies: [PTitle] { titles.filter { !$0.isSeries } }
@@ -207,7 +215,7 @@ enum PText {
         return String(s[r])
     }
 
-    private static let episodeCode = regex(#"S\d{1,3}\s*E\d{1,4}\s*(?:[-:–.]\s*)?"#)
+    private static let episodeCode = regex(#"S\d{1,4}\s*E\d{1,4}\s*(?:[-:–.]\s*)?"#)
     /// "12 Monkeys - S01E01 - Frammentazione" → "Frammentazione" (nil se resta solo il codice).
     static func episode(_ raw: String?) -> String? {
         guard let raw else { return nil }
@@ -320,11 +328,33 @@ enum PlatformBuilder {
         for m in input.movies { if let c = m.categoryId, wantedM.contains(c), !m.streamId.isEmpty { byCatM[c, default: []].append(title(m)) } }
         let live = channels(input)
 
+        // Le serie con lo stesso nome, in qualunque cartella della stessa lingua.
+        let langs = Dictionary(input.seriesCats.map { ($0.id, folderLanguage($0.name)) }, uniquingKeysWith: { a, _ in a })
+        struct Copy { let id: String, year: String?, lang: Int }
+        var sameName: [String: [Copy]] = [:]
+        for s in input.series where !s.seriesId.isEmpty && !input.skipSeries.contains(s.categoryId ?? "") {
+            let n = PText.title(s.name)
+            sameName[PText.key(n.name), default: []].append(
+                Copy(id: s.seriesId, year: PText.year(in: s.releaseDate) ?? n.year, lang: langs[s.categoryId ?? ""] ?? 0))
+        }
+        func copies(of t: PTitle) -> [String] {
+            let l = sameName[PText.key(t.name)] ?? []
+            guard l.count > 1, let me = l.first(where: { $0.id == t.rawID }) else { return [] }
+            let own = Set(t.rawIDs)
+            return Array(l.filter { c in
+                // Anni diversi: un'altra serie con lo stesso nome.
+                !own.contains(c.id) && c.lang == me.lang && (c.year == nil || me.year == nil || c.year == me.year)
+            }.map { $0.id }.prefix(4))
+        }
+
         return found.compactMap { (p, s, m) -> PlatformData? in
-            var all = s.flatMap { byCatS[$0] ?? [] } + m.flatMap { byCatM[$0] ?? [] }
-            all = newest(all, keep: input.keep)
+            // Cartelle e titoli nell'ordine del fornitore.
+            let shows = input.seriesCats.filter { s.contains($0.id) }.flatMap { byCatS[$0.id] ?? [] }
+            let films = input.movieCats.filter { m.contains($0.id) }.flatMap { byCatM[$0.id] ?? [] }
+            var all = newest(mixed(shows, films), keep: input.keep)
             guard !all.isEmpty else { return nil }
-            for i in all.indices.prefix(20) { all[i].isNew = true }
+            for i in all.indices.prefix(20) where all[i].added > 0 { all[i].isNew = true }
+            for i in all.indices where all[i].isSeries { all[i].elsewhere = copies(of: all[i]) }
             return PlatformData(id: p, titles: all, genres: genreRows(all), top10: top(all), channels: live[p] ?? [])
         }
     }
@@ -345,14 +375,30 @@ enum PlatformBuilder {
                       searchKey: PText.key(n.name))
     }
 
+    /// Una serie e un film alternati: senza date né voti (liste M3U) nessuno dei due resta in fondo.
+    private static func mixed(_ a: [PTitle], _ b: [PTitle]) -> [PTitle] {
+        var out: [PTitle] = []
+        out.reserveCapacity(a.count + b.count)
+        for i in 0..<max(a.count, b.count) {
+            if i < a.count { out.append(a[i]) }
+            if i < b.count { out.append(b[i]) }
+        }
+        return out
+    }
     /// Le novità per prime, senza doppioni.
     private static func newest(_ l: [PTitle], keep: Set<String>) -> [PTitle] {
         var pos: [String: Int] = [:], out: [PTitle] = []
-        for t in l.sorted(by: { $0.added != $1.added ? $0.added > $1.added : $0.id < $1.id }) {
+        let order = l.enumerated().sorted { a, b in
+            a.element.added != b.element.added ? a.element.added > b.element.added : a.offset < b.offset
+        }
+        for t in order.map({ $0.element }) {
             let k = "\(t.kind.rawValue)|\(PText.key(t.name))|\(t.year ?? "")"
             if let i = pos[k] {
                 // Al posto della copia più nuova va quella che l'utente ha già salvato o iniziato.
-                if keep.contains(t.id), !keep.contains(out[i].id) { out[i] = t }
+                var one = out[i], other = t
+                if keep.contains(t.id), !keep.contains(one.id) { swap(&one, &other) }
+                if one.isSeries { one.otherIDs = (one.otherIDs + other.rawIDs).filter { $0 != one.rawID } }
+                out[i] = one
             } else {
                 pos[k] = out.count
                 out.append(t)

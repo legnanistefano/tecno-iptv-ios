@@ -763,12 +763,17 @@ private struct DvFind: View {
         .padding(.horizontal, Look.side)
     }
     @ViewBuilder private var genres: some View {
-        if s.data.genres.isEmpty { PEmpty(title: "Cerca una serie o un canale") } else {
+        if s.data.titles.isEmpty { PEmpty(title: "Cerca una serie o un canale") }
+        if !s.data.genres.isEmpty {
             DvHeading("Sfoglia per genere").padding(.top, 21).padding(.bottom, 9)
             LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible())], spacing: 10) {
                 ForEach(Array(s.data.genres.enumerated()), id: \.element.id) { i, g in DvGenreTile(s: s, name: g.name, index: i) }
             }
             .padding(.horizontal, Look.side)
+        }
+        if !s.data.titles.isEmpty {
+            DvHeading(s.data.movies.isEmpty ? "Tutte le serie" : "Tutti i titoli").padding(.top, 24).padding(.bottom, 9)
+            DvAlphabet(s: s, titles: s.data.titles)
         }
     }
     @ViewBuilder private var results: some View {
@@ -807,26 +812,42 @@ private struct DvGridPage: View {
     }
 }
 
-/// Un genere, in ordine alfabetico, con le lettere per restringere.
-private struct DvGenrePage: View {
+/// Titoli in ordine alfabetico, con le lettere per restringere.
+private struct DvAlphabet: View {
     @ObservedObject var s: PlatformSession
-    let name: String
-    @State private var scroll = DvScroll()
+    let titles: [PTitle]
     @State private var letter = "Tutti"
+    /// Calcolati una volta: la pagina si ridisegna spesso (download, avvisi) e l'elenco è lungo.
+    @State private var list: [(title: PTitle, letter: String)] = []
+    @State private var letters: [String] = []
 
     private func first(_ t: PTitle) -> String {
         guard let c = PText.key(t.name).first, c.isLetter else { return "#" }
         return String(c).uppercased()
     }
     var body: some View {
-        let l = s.data.titles(in: name).sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-        let letters = ["Tutti"] + Set(l.map { first($0) }).sorted()
+        VStack(spacing: 0) {
+            if titles.isEmpty { PEmpty(title: "Niente da mostrare") } else {
+                DvChips(items: letters, on: letter) { letter = $0 }.padding(.bottom, 16)
+                DvGrid(s: s, titles: list.filter { letter == "Tutti" || $0.letter == letter }.map { $0.title })
+            }
+        }
+        .task(id: "\(s.store.version)|\(titles.count)") {
+            list = titles.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }.map { (title: $0, letter: first($0)) }
+            letters = ["Tutti"] + Set(list.map { $0.letter }).sorted()
+            if !letters.contains(letter) { letter = "Tutti" }
+        }
+    }
+}
+
+private struct DvGenrePage: View {
+    @ObservedObject var s: PlatformSession
+    let name: String
+    @State private var scroll = DvScroll()
+    var body: some View {
         DvPage(scroll: scroll) { DvInnerHead(s: s) { DvRoundButton("cast", "Trasmetti") { s.castHint() } } } content: {
             DvPageTitle(text: name)
-            if l.isEmpty { PEmpty(title: "Niente da mostrare") } else {
-                DvChips(items: letters, on: letter) { letter = $0 }.padding(.bottom, 16)
-                DvGrid(s: s, titles: letter == "Tutti" ? l : l.filter { first($0) == letter })
-            }
+            DvAlphabet(s: s, titles: s.data.titles(in: name))
         }
     }
 }

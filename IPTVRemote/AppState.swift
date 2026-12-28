@@ -116,7 +116,7 @@ final class AppState: ObservableObject {
 
     private let defaults = UserDefaults.standard
 
-    /// Vero se l'account attivo è una lista M3U (niente serie, scadenza, catchup).
+    /// Vero se l'account attivo è una lista M3U (niente scadenza, catchup).
     var isM3U: Bool { account?.isM3U == true }
 
     init() {
@@ -173,9 +173,12 @@ final class AppState: ObservableObject {
             loadCatalogDates()
             phase = .loggedIn
             if acc.isM3U {
-                // La playlist appena scaricata va subito su disco (Canali + Film),
+                // La playlist appena scaricata va subito su disco (Canali + Film, poi le Serie),
                 // senza un secondo download: il client la tiene per qualche minuto.
-                Task { [weak self] in _ = try? await self?.live(force: true) }
+                Task { [weak self] in
+                    _ = try? await self?.live(force: true)
+                    _ = try? await self?.seriesCatalog(force: true)
+                }
             }
         } catch {
             loginError = errorText(error)
@@ -217,6 +220,7 @@ final class AppState: ObservableObject {
         epg = EPGIndex(); epgTask?.cancel(); epgTask = nil; epgLoading = false; epgToken = UUID()
         account = nil; client = nil; userInfo = nil; loginError = nil
         m3uEPGURL = nil
+        M3UEpisodeStore.shared.open(nil)
         resetCaches()
         phase = .loggedOut
     }
@@ -271,7 +275,16 @@ final class AppState: ObservableObject {
     func vod(force: Bool = false) async throws -> (cats: [XtreamCategory], items: [XtreamVODStream]) {
         if !force {
             if let c = vodCache { return c }
-            if let d: (cats: [XtreamCategory], items: [XtreamVODStream]) = await diskLoad(.vod) {
+            let current = m3uFilesCurrent
+            if var d: (cats: [XtreamCategory], items: [XtreamVODStream]) = await diskLoad(.vod) {
+                if isM3U, !current {
+                    // Intanto è arrivata la lista nuova: quella appena letta è vecchia.
+                    if m3uFilesCurrent { return try await vod() }
+                    // Lista salvata da una versione di prima: le puntate non sono film.
+                    d.cats.removeAll { $0.name.hasPrefix("Serie · ") }
+                    let keep = Set(d.cats.map { $0.id })
+                    d.items.removeAll { !keep.contains($0.categoryId ?? "") }
+                }
                 vodCache = d; return d
             }
         }
@@ -281,8 +294,6 @@ final class AppState: ObservableObject {
     }
 
     func seriesCatalog(force: Bool = false) async throws -> (cats: [XtreamCategory], items: [XtreamSeries]) {
-        // Le liste M3U non hanno la struttura a stagioni: le serie stanno fra i Film.
-        if isM3U { return ([], []) }
         if !force {
             if let c = seriesCache { return c }
             if let d: (cats: [XtreamCategory], items: [XtreamSeries]) = await diskLoad(.series) {
@@ -299,6 +310,7 @@ final class AppState: ObservableObject {
         if isM3U {
             // Una sola playlist per Canali e Film: aggiornarne una salva anche l'altra.
             _ = try? await live(force: true)
+            _ = try? await seriesCatalog(force: true)
             return
         }
         _ = try? await live(force: true)
@@ -325,8 +337,8 @@ final class AppState: ObservableObject {
         if liveCache != nil, isStale(.live), inflight[.live] == nil {
             Task { [weak self] in _ = try? await self?.live(force: true) }
         }
-        guard !isM3U else { return }     // M3U: una sola playlist, già aggiornata con i canali
-        if vodCache != nil, isStale(.vod), inflight[.vod] == nil {
+        // M3U: i film stanno nella stessa playlist, già aggiornata con i canali.
+        if !isM3U, vodCache != nil, isStale(.vod), inflight[.vod] == nil {
             Task { [weak self] in _ = try? await self?.vod(force: true) }
         }
         if seriesCache != nil, isStale(.series), inflight[.series] == nil {
@@ -350,7 +362,8 @@ final class AppState: ObservableObject {
                 guard self.account == acc else { return }
                 self.vodCache = r
             case .series:
-                let r: (cats: [XtreamCategory], items: [XtreamSeries]) = try await self.networkLoad(.series)
+                let r: (cats: [XtreamCategory], items: [XtreamSeries]) =
+                    acc?.isM3U == true ? try await self.m3uSeriesLoad() : try await self.networkLoad(.series)
                 guard self.account == acc else { return }
                 self.seriesCache = r
             }
@@ -440,12 +453,227 @@ final class AppState: ObservableObject {
             epg = EPGIndex(); epgTask?.cancel(); epgTask = nil; epgLoading = false; epgToken = UUID()
             try? FileManager.default.removeItem(at: dir.appendingPathComponent("epg.json"))
         }
-        guard catsData != nil, itemsData != nil, inflight[other] == nil else { return }
+        guard catsData != nil, itemsData != nil else { return }
+        // Da qui Canali e Film su disco sono quelli nuovi, senza puntate fra i film.
+        try? Data(Self.m3uFormat.utf8).write(to: dir.appendingPathComponent("m3u_format.txt"), options: .atomic)
+        guard inflight[other] == nil else { return }
         // L'altra lista è cambiata su disco: la scheda la rilegge (onChange della data).
         if other == .live { liveCache = nil } else { vodCache = nil }
         catalogUpdated[other] = Date()
         refreshedThisLaunch.insert(other)
         refreshFailed.remove(other)
+    }
+
+    // MARK: serie delle liste M3U
+
+    private static let m3uFormat = "2"
+    /// Falso per le liste salvate dalle versioni che mettevano ogni puntata tra i film: si riscaricano subito.
+    private var m3uFilesCurrent: Bool {
+        guard let dir = catalogDir else { return false }
+        return FileManager.default.fileExists(atPath: dir.appendingPathComponent("m3u_format.txt").path)
+    }
+
+    /// Serie, stagioni e puntate di una lista M3U (dal pannello o ricostruite dalla playlist).
+    private func m3uSeriesLoad() async throws -> (cats: [XtreamCategory], items: [XtreamSeries]) {
+        guard let cl = client else { throw XtreamError.notAuthenticated }
+        let acc = account, dir = catalogDir
+        let archive = dir?.appendingPathComponent("series_episodes.dat")
+        let hasArchive = archive.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
+        // Serie già salvate dal pannello (nessun archivio): un suo errore non le sostituisce, gli id sarebbero altri.
+        let fromServer = fileDate(.series) != nil && !hasArchive
+        refreshing.insert(.series)
+        defer { refreshing.remove(.series) }
+        do {
+            let raw = try await cl.m3uSeries(onlyServer: fromServer)
+            try Task.checkCancellation()
+            guard account == acc else { throw CancellationError() }
+            // Dalla playlist al pannello: gli id cambiano, quelli usati finora si traducono prima di togliere l'archivio.
+            let rebuilt = hasArchive && raw.episodes == nil ? await rebuiltIDs(dir) : nil
+            let r = try await Task.detached(priority: .userInitiated) { () throws -> (cats: [XtreamCategory], items: [XtreamSeries]) in
+                let cats: [XtreamCategory], items: [XtreamSeries]
+                do {
+                    cats = try JSONDecoder().decode([XtreamCategory].self, from: raw.categories)
+                    items = try JSONDecoder().decode([XtreamSeries].self, from: raw.series)
+                } catch { throw XtreamError.decoding(error) }
+                if let dir, let archive {
+                    let fm = FileManager.default
+                    try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                    // L'archivio per primo: senza, le schede delle serie ricostruite resterebbero vuote.
+                    if let e = raw.episodes { try e.write(to: archive, options: .atomic) } else { try? fm.removeItem(at: archive) }
+                    try? raw.categories.write(to: dir.appendingPathComponent("series_cats.json"), options: .atomic)
+                    try? raw.series.write(to: dir.appendingPathComponent("series_items.json"), options: .atomic)
+                }
+                return (cats, items)
+            }.value
+            guard account == acc else { throw CancellationError() }
+            M3UEpisodeStore.shared.open(archive)
+            let old = await oldM3U?.value
+            guard account == acc else { throw CancellationError() }
+            let names = SeriesNames(cats: r.cats, items: r.items)
+            if let old { adopt(old, names, cats: r.cats, fromServer: raw.episodes == nil, dir: dir) }
+            if let rebuilt { adopt(rebuilt, names, cats: r.cats) }
+            catalogUpdated[.series] = Date()
+            refreshedThisLaunch.insert(.series)
+            refreshFailed.remove(.series)
+            return r
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            if account == acc { refreshFailed.insert(.series) }
+            throw error
+        }
+    }
+
+    /// Trova una serie dal nome: prima nella stessa cartella, altrimenti solo se quel nome è di una serie sola.
+    private struct SeriesNames {
+        private var inFolder: [String: XtreamSeries] = [:]
+        private var byName: [String: [XtreamSeries]] = [:]
+        init(cats: [XtreamCategory], items: [XtreamSeries]) {
+            let names = Dictionary(cats.map { ($0.id, $0.name) }, uniquingKeysWith: { a, _ in a })
+            for s in items {
+                let k = M3UParser.seriesKey(s.name), f = Self.folder(names[s.categoryId ?? ""] ?? "") + "|" + k
+                if inFolder[f] == nil { inFolder[f] = s }
+                byName[k, default: []].append(s)
+            }
+        }
+        static func folder(_ s: String) -> String { s.trimmingCharacters(in: .whitespaces) }
+        func find(_ name: String, folder: String) -> XtreamSeries? {
+            let k = M3UParser.seriesKey(name)
+            if let s = inFolder[Self.folder(folder) + "|" + k] { return s }
+            return byName[k].flatMap { $0.count == 1 ? $0[0] : nil }
+        }
+    }
+
+    /// Quello che le versioni di prima trattavano da film: puntate iniziate, scaricate o fra i preferiti,
+    /// e le cartelle di serie nascoste a mano.
+    private struct OldM3U: Codable, Sendable {
+        struct Episode: Codable, Sendable { let id: String, name: String, url: String, folder: String }
+        var episodes: [Episode] = []
+        var hidden: [String] = []
+    }
+    private var oldM3U: Task<OldM3U?, Never>?
+
+    /// Lo legge dalla vecchia lista dei film prima che la nuova la sostituisca, e lo tiene da parte finché serve.
+    private func collectOldM3U() {
+        oldM3U = nil
+        guard isM3U, let dir = catalogDir else { return }
+        let file = dir.appendingPathComponent("m3u_old.json"), current = m3uFilesCurrent
+        let used = Array(resumeMeta.keys) + Array(favorites) + DownloadManager.shared.items.map { $0.id }
+        let wanted = Set(used.filter { $0.hasPrefix("movie:m") }.map { String($0.dropFirst(6)) })
+        let hidden = userHiddenCats[.vod] ?? []
+        oldM3U = Task.detached(priority: .userInitiated) {
+            if let d = try? Data(contentsOf: file), let o = try? JSONDecoder().decode(OldM3U.self, from: d) { return o }
+            let mark = "Serie · "
+            guard !current, !wanted.isEmpty || !hidden.isEmpty,
+                  let c = try? Data(contentsOf: dir.appendingPathComponent("vod_cats.json")),
+                  let cats = try? JSONDecoder().decode([XtreamCategory].self, from: c) else { return nil }
+            let names = Dictionary(cats.map { ($0.id, $0.name.replacingOccurrences(of: mark, with: "")) }, uniquingKeysWith: { a, _ in a })
+            var out = OldM3U()
+            out.hidden = cats.filter { hidden.contains($0.id) && $0.name.hasPrefix(mark) }.map { String($0.name.dropFirst(mark.count)) }
+            if !wanted.isEmpty, let d = try? Data(contentsOf: dir.appendingPathComponent("vod_items.json")),
+               let list = try? JSONDecoder().decode([XtreamVODStream].self, from: d) {
+                out.episodes = list.compactMap { m in
+                    guard wanted.contains(m.streamId), let u = m.m3uURL, M3UParser.isEpisode(name: m.name, url: u) else { return nil }
+                    return OldM3U.Episode(id: m.streamId, name: m.name, url: u, folder: names[m.categoryId ?? ""] ?? "")
+                }
+            }
+            guard !out.episodes.isEmpty || !out.hidden.isEmpty else { return nil }
+            if let d = try? JSONEncoder().encode(out) { try? d.write(to: file, options: .atomic) }
+            return out
+        }
+    }
+
+    /// Porta ripresa, preferiti, download e cartelle nascoste di quelle puntate sulla loro serie.
+    private func adopt(_ old: OldM3U, _ names: SeriesNames, cats: [XtreamCategory], fromServer: Bool, dir: URL?) {
+        oldM3U = nil
+        var notes: [(key: String, ref: EpRef)] = []
+        for e in old.episodes {
+            let from = "movie:\(e.id)"
+            let code = M3UEpisodeName.parse(e.name, loose: true)
+            let s = names.find(code?.series ?? e.name, folder: e.folder)
+            if let s { moveFavorite(from, to: "series:\(s.seriesId)") }
+            let ref = s.flatMap { s in
+                code.map { EpRef(seriesID: s.seriesId, seriesName: s.name, season: $0.season, number: $0.number,
+                                 name: $0.title, minutes: nil, image: nil, next: nil) }
+            }
+            // Un file già scaricato tiene il suo nome (e la sua ripresa), ma si sa di che serie è.
+            if DownloadManager.shared.item(id: from) != nil {
+                if let ref { notes.append((key: from, ref: ref)) }
+                continue
+            }
+            guard let id = fromServer ? M3UParser.panelID(e.url, kind: "series") : e.id else { continue }
+            moveResume(from, to: "ep:\(id)")
+            if let ref { notes.append((key: "ep:\(id)", ref: ref)) }
+        }
+        hideFolders(old.hidden, in: cats)
+        if !notes.isEmpty { PlatformStore.shared.note(notes) }
+        commitResume()
+        if let dir { try? FileManager.default.removeItem(at: dir.appendingPathComponent("m3u_old.json")) }
+    }
+
+    /// Id delle serie e delle puntate ricostruite dalla playlist che l'utente ha usato.
+    private struct RebuiltIDs: Sendable {
+        var episodes: [String: String] = [:]                       // "ep:m…" → "ep:123"
+        var series: [String: (name: String, folder: String)] = [:] // "s…" → nome e cartella
+        var hidden: [String] = []                                  // cartelle nascoste a mano
+    }
+    private func rebuiltIDs(_ dir: URL?) async -> RebuiltIDs? {
+        guard let dir else { return nil }
+        let used = Array(resumeMeta.keys) + DownloadManager.shared.items.map { $0.id }
+        let keys = Set(used.filter { $0.hasPrefix("ep:m") }), hidden = userHiddenCats[.series] ?? []
+        return await Task.detached(priority: .userInitiated) {
+            var out = RebuiltIDs()
+            for k in keys {
+                if let u = M3UEpisodeStore.shared.url(for: String(k.dropFirst(3))),
+                   let id = M3UParser.panelID(u.absoluteString, kind: "series") { out.episodes[k] = "ep:\(id)" }
+            }
+            guard let c = try? Data(contentsOf: dir.appendingPathComponent("series_cats.json")),
+                  let i = try? Data(contentsOf: dir.appendingPathComponent("series_items.json")),
+                  let cats = try? JSONDecoder().decode([XtreamCategory].self, from: c),
+                  let items = try? JSONDecoder().decode([XtreamSeries].self, from: i) else { return out }
+            let names = Dictionary(cats.map { ($0.id, $0.name) }, uniquingKeysWith: { a, _ in a })
+            out.hidden = cats.filter { hidden.contains($0.id) }.map { $0.name }
+            for s in items { out.series[s.seriesId] = (name: s.name, folder: names[s.categoryId ?? ""] ?? "") }
+            return out
+        }.value
+    }
+    private func adopt(_ ids: RebuiltIDs, _ names: SeriesNames, cats: [XtreamCategory]) {
+        PlatformStore.shared.note([])       // carica le puntate note di questo account, se nessuno l'ha ancora fatto
+        hideFolders(ids.hidden, in: cats)
+        func new(_ id: String) -> String? { ids.series[id].flatMap { names.find($0.name, folder: $0.folder)?.seriesId } }
+        for f in favorites where f.hasPrefix("series:s") {
+            if let id = new(String(f.dropFirst(7))) { moveFavorite(f, to: "series:\(id)") }
+        }
+        var notes: [(key: String, ref: EpRef)] = []
+        for (from, to) in ids.episodes {
+            let file = DownloadManager.shared.item(id: from) != nil
+            if var ref = PlatformStore.shared.ref(from), let id = new(ref.seriesID) {
+                ref.seriesID = id
+                ref.next = ref.next.flatMap { ids.episodes[$0] }
+                notes.append((key: file ? from : to, ref: ref))
+            }
+            if !file { moveResume(from, to: to) }
+        }
+        if !notes.isEmpty { PlatformStore.shared.note(notes) }
+        commitResume()
+    }
+
+    private func hideFolders(_ list: [String], in cats: [XtreamCategory]) {
+        let hidden = Set(list.map { SeriesNames.folder($0) })
+        for c in cats where hidden.contains(SeriesNames.folder(c.name)) { setCategory(c.id, hidden: true, kind: .series) }
+    }
+    private func moveFavorite(_ from: String, to: String) {
+        guard favorites.contains(from) else { return }
+        favorites.remove(from)
+        favorites.insert(to)
+        defaults.set(Array(favorites), forKey: "favorites")
+    }
+    private func moveResume(_ from: String, to: String) {
+        guard var m = resumeMeta[from] else { return }
+        m.kind = "ep"
+        if resumeMeta[to] == nil { resumeMeta[to] = m; resume[to] = resume[from] }
+        resumeMeta[from] = nil; resume[from] = nil
+        movedKeys[from] = to
     }
 
     private func diskLoad<C: Decodable & Sendable, I: Decodable & Sendable>(_ kind: CatalogKind) async -> (cats: [C], items: [I])? {
@@ -479,6 +707,8 @@ final class AppState: ObservableObject {
 
     private func fileDate(_ kind: CatalogKind) -> Date? {
         guard let dir = catalogDir else { return nil }
+        // Liste M3U salvate dalle versioni di prima (puntate fra i film): valgono come mai aggiornate.
+        if isM3U, kind != .series, !m3uFilesCurrent { return nil }
         let f = dir.appendingPathComponent("\(kind.rawValue)_items.json")
         return (try? FileManager.default.attributesOfItem(atPath: f.path))?[.modificationDate] as? Date
     }
@@ -487,7 +717,9 @@ final class AppState: ObservableObject {
         catalogUpdated = [:]
         for k in CatalogKind.allCases { if let d = fileDate(k) { catalogUpdated[k] = d } }
         loadM3UEPGSource()
+        M3UEpisodeStore.shared.open(isM3U ? catalogDir?.appendingPathComponent("series_episodes.dat") : nil)
         reloadAccountLists()     // recenti e categorie personalizzate dell'account attivo
+        collectOldM3U()
     }
 
     /// Liste M3U: la guida indicata dalla playlist (salvata all'ultimo aggiornamento).
@@ -520,7 +752,11 @@ final class AppState: ObservableObject {
 
     // MARK: - ripresa visione (secondi)
 
+    /// Chiavi cambiate mentre l'app è aperta: un lettore già partito continua a usare quella vecchia.
+    private var movedKeys: [String: String] = [:]
+
     func resumePosition(_ id: String) -> Double {
+        let id = movedKeys[id] ?? id
         if let m = resumeMeta[id], !isMine(id, m) { return 0 }
         return resume[id] ?? 0
     }
@@ -559,6 +795,7 @@ final class AppState: ObservableObject {
     /// Chiamata a ogni avanzamento del player: aggiorna in memoria, salva su disco
     /// al massimo ogni pochi secondi (niente ridisegni durante la visione).
     func setResume(_ id: String, seconds: Double, duration: Double = 0) {
+        let id = movedKeys[id] ?? id
         if seconds < 5 { resume[id] = nil } else { resume[id] = seconds }
         if var m = resumeMeta[id] {
             m.seconds = seconds
@@ -573,6 +810,7 @@ final class AppState: ObservableObject {
 
     /// Finito: niente ripresa e spunta "visto". `duration` 0 = quella già nota.
     func markWatched(_ id: String, duration: Double) {
+        let id = movedKeys[id] ?? id
         resume[id] = nil
         if var m = resumeMeta[id] {
             m.seconds = 0
@@ -586,6 +824,8 @@ final class AppState: ObservableObject {
 
     /// Prima di aprire il player per un film/episodio: titolo e locandina per la fila.
     func noteWatching(_ id: String, title: String, poster: String?, kind: String, ext: String?) {
+        let kind = movedKeys[id] == nil ? kind : "ep"
+        let id = movedKeys[id] ?? id
         // Stesso id ma di un altro server: è un altro video.
         if let old = resumeMeta[id], !isMine(id, old) { resume[id] = nil; resumeMeta[id] = nil }
         var m = resumeMeta[id] ?? ResumeMeta(title: title, poster: poster, kind: kind, ext: ext)

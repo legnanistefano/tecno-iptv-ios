@@ -412,12 +412,22 @@ private struct SkyHomeTab: View {
         if !l.isEmpty { SkyLine(title: "Iniziati") { ForEach(l) { SkyCard(s: s, t: $0.title, r: $0) } } }
     }
 
+    /// Solo serie, i voti più alti per primi (un 10 tondo viene quasi sempre da pochissimi voti).
+    private var shows: [PTitle] {
+        func vote(_ t: PTitle) -> Double { t.rating > 9.4 ? 0 : t.rating }
+        return s.data.series.enumerated().sorted { a, b in
+            let x = vote(a.element), y = vote(b.element)
+            return x != y ? x > y : a.offset < b.offset
+        }.map { $0.element }
+    }
+
     @ViewBuilder private var rows: some View {
+        let shows = self.shows
         let sport = s.data.channels(.sport).filter { !$0.name.contains("24") }
         let cinema = s.data.channels(.cinema)
         let fun = s.data.titles(inAny: ["Commedie", "Documentari", "Reality", "Talk show"])
         if !sport.isEmpty { SkyLine(title: "Dirette Sport") { ForEach(sport) { SkyLiveCard(s: s, c: $0, list: sport) } } }
-        titles("Le serie del momento", Array(s.data.top10.prefix(8)), all: s.data.top10)
+        titles("Le serie del momento", Array(shows.prefix(8)), all: shows)
         if !cinema.isEmpty { SkyLine(title: "Il cinema in onda") { ForEach(cinema) { SkyLiveCard(s: s, c: $0, list: cinema) } } }
         titles("Il meglio dell’intrattenimento", Array(fun.prefix(20)), all: fun)
         titles("Aggiunti di recente", s.data.recent, all: s.data.recent)
@@ -621,7 +631,9 @@ private struct SkyCategoryPage: View {
             ForEach(l) { g in
                 SkyLine(title: g.name, action: { s.push(.grid(g.name, g.titles)) }) { ForEach(g.titles.prefix(30)) { SkyCard(s: s, t: $0) } }
             }
-        } else if !c.titles.isEmpty {
+        }
+        // Sempre: non tutti i titoli hanno un genere.
+        if !c.titles.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
                 SkyLineTitle(text: "Tutti i titoli")
                 SkyGrid(s: s, titles: c.titles)
@@ -842,7 +854,7 @@ private struct SkyTitlePage: View {
         return VStack(alignment: .leading, spacing: 0) {
             SkyGenreTag(t: t)
             Text(t.name).font(SkyLook.font(24, .medium)).lineLimit(3).padding(.top, 4).padding(.bottom, 6).accessibilityAddTraits(.isHeader)
-            if let e { Text("Stagione \(e.season), ep \(e.number)").font(SkyLook.font(15, .bold)) }
+            if let e { Text(verbatim: "Stagione \(e.season), ep \(e.number)").font(SkyLook.font(15, .bold)) }
             facts(minutes).padding(.top, 5)
             if let r, r.fraction > 0 { left(r).padding(.top, 8) }
             if let text = plot { PPlot(text: text, lines: 6, font: SkyLook.font(15)).padding(.top, 10) }

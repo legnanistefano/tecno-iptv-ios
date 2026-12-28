@@ -73,20 +73,13 @@ struct SeriesView: View {
                         }
                         .refreshable { await load(force: true) }
                         .overlay {
-                            if list.isEmpty && !app.isM3U {
+                            if list.isEmpty {
                                 StatusView(message: onlyFav
                                            ? "Nessun preferito qui.\nTieni premuto una serie e scegli «Aggiungi ai preferiti»."
                                            : (search.isEmpty ? "Nessuna serie in questa categoria." : "Nessun risultato per «\(search)»."))
                             }
                         }
                     }
-                }
-            }
-            .overlay {
-                // Le liste M3U non hanno stagioni ed episodi: le serie sono fra i Film.
-                if app.isM3U {
-                    StatusView(message: "Con le liste M3U le serie si trovano in Film")
-                        .background(Color(.systemBackground))
                 }
             }
             .navigationTitle("Serie")

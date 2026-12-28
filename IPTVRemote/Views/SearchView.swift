@@ -184,6 +184,8 @@ struct SearchView: View {
             any = true
             let h = app.excludedCategoryIDs(m.cats, kind: .vod); movies = m.items.filter { !h.contains($0.categoryId ?? "") }
         }
+        // Le serie possono richiedere un download: intanto si cerca già in canali e film.
+        if any { dataVersion += 1; ready = true }
         if let s = try? await app.seriesCatalog() {
             any = true
             let h = app.excludedCategoryIDs(s.cats, kind: .series); series = s.items.filter { !h.contains($0.categoryId ?? "") }

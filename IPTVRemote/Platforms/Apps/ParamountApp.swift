@@ -738,7 +738,7 @@ private struct HubPage: View {
 
     @ViewBuilder private func series(_ l: [PTitle]) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Top 10").font(av(16, .demi)).padding(.horizontal, 16).accessibilityAddTraits(.isHeader)
+            Text(s.data.ranked ? "Top 10" : "In evidenza").font(av(16, .demi)).padding(.horizontal, 16).accessibilityAddTraits(.isHeader)
             PLine(spacing: Look.gap, inset: 0) {
                 ForEach(Array(Hub.best(l, 10).enumerated()), id: \.element.id) { i, t in
                     Sleeve(s: s, t: t, number: i + 1).padding(.top, 14).padding(.leading, i == 0 ? 22 : 5)
@@ -751,6 +751,11 @@ private struct HubPage: View {
             let x = g.titles.filter { $0.isSeries }
             if !x.isEmpty { Line(title: g.name) { ForEach(x.prefix(20)) { t in Sleeve(s: s, t: t) } } }
         }
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Tutte le serie").font(av(16, .demi)).padding(.horizontal, 16).accessibilityAddTraits(.isHeader)
+            SleeveGrid(s: s, titles: l, ribbon: true)
+        }
+        .padding(.top, 24).frame(maxWidth: .infinity, alignment: .leading)
     }
     private func all(_ l: [PTitle]) -> some View {
         VStack(alignment: .leading, spacing: 8) {

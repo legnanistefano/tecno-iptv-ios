@@ -23,6 +23,8 @@ struct MiniPlayerSession: Identifiable {
     /// Timer "fine programma"/"fine film": la scadenza segue la riproduzione
     /// (in pausa si sposta in avanti invece di scattare).
     var sleepFollowsPlayback = false
+    /// Comandi della piattaforma da cui è partito (nil = quelli di Tecno).
+    var skin: PlayerSkin?
     // <<< onda5-fix
 }
 
@@ -209,7 +211,7 @@ final class MiniPlayerCenter: ObservableObject {
         guard var s = session, !s.live else { return }
         let ctl = s.controller
         if let k = s.resumeKey, ctl.durationSeconds > 0 {
-            app?.setResume(k, seconds: 0, duration: ctl.durationSeconds)
+            app?.markWatched(k, duration: ctl.durationSeconds)
             app?.commitResume()
         }
         let next = s.episodeIndex + 1

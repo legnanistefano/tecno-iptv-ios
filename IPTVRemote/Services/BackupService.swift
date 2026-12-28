@@ -361,6 +361,8 @@ enum BackupKeys {
     static let recentPrefix = "recentChannels."
     static let hiddenPrefix = "hiddenCats."
     static let orderPrefix = "catOrder."
+    /// Piattaforme, per account: voti, ordine della lista, serie delle puntate, titoli tolti da "Continua".
+    static let platformPrefix = "pf."
 
     /// "Visti di recente" tenuti per account (vedi `AppState.maxRecentChannels`).
     static let maxRecentChannels = 20
@@ -369,6 +371,7 @@ enum BackupKeys {
     static let settingsKeys: Set<String> = [
         "autoRefreshHours", "liveFormat",                         // AppState
         "videoFit", "subtitleScale",                              // player VLC
+        "home.start", "home.platforms",                           // Home
         "parentalEnabled", "parentalPIN",                         // controllo genitori
         "vpnCheckMode", "vpnActivationMethod", "vpnShortcutName", // VPNMonitor
         reminderLead,                                             // ReminderManager
@@ -401,7 +404,7 @@ enum BackupKeys {
         if key == favorites { return .favorites }
         if key == lastLiveChannel || key.hasPrefix(recentPrefix) { return .recents }
         if key.hasPrefix(hiddenPrefix) || key.hasPrefix(orderPrefix) { return .categories }
-        if key == resume || key == resumeMeta { return .resume }
+        if key == resume || key == resumeMeta || key.hasPrefix(platformPrefix) { return .resume }
         if key == reminders { return .reminders }
         if settingsKeys.contains(key) || settingsPrefixes.contains(where: { key.hasPrefix($0) }) { return .settings }
         return .other
@@ -715,7 +718,7 @@ enum BackupService {
                 let n: Int
                 if let data = dict[BackupKeys.resumeMeta]?.dataValue,
                    let m = try? JSONDecoder().decode([String: ResumeMeta].self, from: data) {
-                    n = m.count
+                    n = m.values.filter { $0.inProgress }.count
                 } else {
                     n = dict[BackupKeys.resume]?.numberDict?.count ?? 0
                 }
@@ -883,10 +886,12 @@ enum BackupService {
             // Stessa voce su entrambi: i secondi seguono la scheda più recente (come resumeMeta),
             // così la fila "Continua a guardare" e la ripresa del player coincidono.
             var m = a
-            for (id, secs) in b {
-                guard a[id] != nil else { m[id] = secs; continue }
-                if let bm = backupMeta[id], localMeta[id].map({ bm.updatedAt > $0.updatedAt }) ?? true {
-                    m[id] = secs        // la visione del backup è più recente
+            for id in Set(a.keys).union(b.keys) {
+                if let lm = localMeta[id] {
+                    // Se vince la scheda del backup, anche i secondi sono i suoi (nessuno = finito).
+                    if let bm = backupMeta[id], newer(bm, than: lm) { m[id] = b[id] }
+                } else if a[id] == nil || backupMeta[id] != nil {
+                    m[id] = b[id] ?? a[id]
                 }
             }
             return .dict(m.mapValues { .double($0) })
@@ -897,11 +902,51 @@ enum BackupService {
                   let lb = backup.dataValue, let b = try? dec.decode([String: ResumeMeta].self, from: lb)
             else { return nil }
             // Stessa voce su entrambi: vince la visione più recente.
-            let m = b.merging(a) { theirs, mine in mine.updatedAt >= theirs.updatedAt ? mine : theirs }
+            let m = b.merging(a) { theirs, mine in newer(theirs, than: mine) ? theirs : mine }
             guard let data = try? JSONEncoder().encode(m) else { return nil }
             return .data(data)
         }
+        if key.hasPrefix("pf.listOrder.") {
+            guard let a = local.stringArray, let b = backup.stringArray else { return nil }
+            return .array(union(a, b).map { .string($0) })
+        }
+        if key.hasPrefix("pf.likes.") {
+            guard let a = local.numberDict, let b = backup.numberDict else { return nil }
+            return .dict(b.merging(a) { _, mine in mine }.compactMapValues { v in Int(exactly: v).map { BackupValue.int($0) } })
+        }
+        if key.hasPrefix("pf.episodes.") {
+            return mergedJSON(local, backup) { (mine: EpRef, theirs: EpRef) -> EpRef in
+                var r = mine
+                if r.next == nil { r.next = theirs.next }
+                return r
+            }
+        }
+        if key.hasPrefix("pf.dismissed.") {
+            return mergedJSON(local, backup) { (mine: Date, theirs: Date) -> Date in max(mine, theirs) }
+        }
         return nil
+    }
+
+    /// Unisce due dizionari salvati come JSON; `pick(questo telefono, backup)` quando la voce è in entrambi.
+    private static func mergedJSON<T: Codable>(_ local: BackupValue, _ backup: BackupValue, pick: (T, T) -> T) -> BackupValue? {
+        let dec = JSONDecoder()
+        guard let la = local.dataValue, let a = try? dec.decode([String: T].self, from: la),
+              let lb = backup.dataValue, let b = try? dec.decode([String: T].self, from: lb),
+              let data = try? JSONEncoder().encode(a.merging(b) { mine, theirs in pick(mine, theirs) }) else { return nil }
+        return .data(data)
+    }
+
+    /// Stesso id su due dispositivi: la scheda del backup sostituisce quella di qui?
+    private static func newer(_ theirs: ResumeMeta, than mine: ResumeMeta) -> Bool {
+        // Server diversi: è un altro video. Resta quello di qui, a meno che solo l'altro sia del server in uso.
+        if let a = mine.scope, let b = theirs.scope, a != b { return b == AppState.current?.resumeScope }
+        // Solo aperto e richiuso: non cancella una visione vera.
+        func onlyOpened(_ m: ResumeMeta) -> Bool {
+            if m.seconds >= 30 || m.seen == true { return false }
+            return m.seen != nil || m.duration <= 0
+        }
+        if onlyOpened(theirs) != onlyOpened(mine) { return onlyOpened(mine) }
+        return theirs.updatedAt > mine.updatedAt
     }
 
     private static func union(_ a: [String], _ b: [String]) -> [String] {

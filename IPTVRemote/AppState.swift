@@ -35,6 +35,13 @@ struct ResumeMeta: Codable, Equatable {
     var seconds: Double = 0
     var duration: Double = 0
     var updatedAt = Date()
+    /// Visto fino in fondo (nil nei dati salvati prima di questo campo).
+    var seen: Bool? = nil
+    /// Server in cui è stato guardato (impronta): gli id del fornitore valgono solo lì (nil = non si sa).
+    var scope: String? = nil
+
+    /// Iniziato e non finito.
+    var inProgress: Bool { seconds >= 30 && (duration <= 0 || seconds < duration * 0.95) }
 
     var remainingLabel: String {
         guard duration > 0 else { return "Ripresa da \(Self.clock(seconds))" }
@@ -80,14 +87,16 @@ final class AppState: ObservableObject {
 
     // "Continua a guardare": aggiornato in memoria a ogni secondo di visione,
     // pubblicato (ridisegno delle schede) solo quando il player si chiude.
-    private var resumeMeta: [String: ResumeMeta] = [:]
+    private var resumeMeta: [String: ResumeMeta] = [:] { didSet { resumeVersion &+= 1 } }
+    /// Cresce a ogni cambio della ripresa: le piattaforme rifanno «Continua a guardare» solo se serve.
+    private(set) var resumeVersion = 0
     private var resumeSaveTask: Task<Void, Never>?
     @Published var preferredFormat: XtreamStreamFormat = .m3u8 {
         didSet { persistFormat(); rebuildClient() }
     }
 
     private(set) var client: XtreamClient?
-    private var resume: [String: Double] = [:]
+    private var resume: [String: Double] = [:] { didSet { resumeVersion &+= 1 } }
 
     // Cache del catalogo (riempite una volta, condivise fra Live/Film/Serie/Cerca).
     private var liveCache: (cats: [XtreamCategory], items: [XtreamLiveStream])?
@@ -511,7 +520,41 @@ final class AppState: ObservableObject {
 
     // MARK: - ripresa visione (secondi)
 
-    func resumePosition(_ id: String) -> Double { resume[id] ?? 0 }
+    func resumePosition(_ id: String) -> Double {
+        if let m = resumeMeta[id], !isMine(id, m) { return 0 }
+        return resume[id] ?? 0
+    }
+    /// Dati di ripresa di un film o di una puntata (nil se mai aperto). Usato dalle piattaforme.
+    func resumeInfo(_ id: String) -> ResumeMeta? { resumeMeta[id].flatMap { isMine(id, $0) ? $0 : nil } }
+    /// Solo di questo server: le piattaforme cercano il titolo nel suo catalogo.
+    var resumeEntries: [String: ResumeMeta] {
+        let here = resumeScope
+        return resumeMeta.filter { $0.value.scope == nil || $0.value.scope == here }
+    }
+    /// Server del video che partirebbe con questo id: quello del file scaricato, se c'è, altrimenti quello attivo.
+    private func owner(_ id: String) -> String? {
+        if DownloadManager.shared.localURL(for: id) != nil, let s = DownloadManager.shared.item(id: id)?.scope { return s }
+        return resumeScope
+    }
+    private func isMine(_ id: String, _ m: ResumeMeta) -> Bool {
+        m.scope == nil || m.scope == owner(id)
+    }
+    /// Gli id dei video valgono per il server: cambiando utente sullo stesso server la ripresa resta.
+    var resumeScope: String? {
+        guard let acc = account else { return nil }
+        if let m = serverMemo, m.raw == acc.server { return m.scope }
+        let s = Self.serverScope(of: acc)
+        serverMemo = (raw: acc.server, scope: s)
+        return s
+    }
+    /// Impronta del server, uguale comunque sia scritto l'indirizzo ("host:80", "http://host:80/").
+    private static func serverScope(of acc: XtreamAccount) -> String {
+        fingerprint(XtreamClient(account: acc).baseURL)
+    }
+    static func fingerprint(_ base: String) -> String {
+        String(SHA256.hash(data: Data(base.lowercased().utf8)).map { String(format: "%02x", $0) }.joined().prefix(16))
+    }
+    private var serverMemo: (raw: String, scope: String)?
 
     /// Chiamata a ogni avanzamento del player: aggiorna in memoria, salva su disco
     /// al massimo ogni pochi secondi (niente ridisegni durante la visione).
@@ -521,6 +564,21 @@ final class AppState: ObservableObject {
             m.seconds = seconds
             if duration > 0 { m.duration = duration }
             m.updatedAt = Date()
+            // La spunta "visto" resta finché non se ne rivedono almeno 30 secondi.
+            if seconds >= 30 { m.seen = m.duration > 0 && seconds >= m.duration * 0.95 }
+            resumeMeta[id] = m
+        }
+        scheduleResumeSave()
+    }
+
+    /// Finito: niente ripresa e spunta "visto". `duration` 0 = quella già nota.
+    func markWatched(_ id: String, duration: Double) {
+        resume[id] = nil
+        if var m = resumeMeta[id] {
+            m.seconds = 0
+            if duration > 0 { m.duration = duration }
+            m.seen = true
+            m.updatedAt = Date()
             resumeMeta[id] = m
         }
         scheduleResumeSave()
@@ -528,7 +586,11 @@ final class AppState: ObservableObject {
 
     /// Prima di aprire il player per un film/episodio: titolo e locandina per la fila.
     func noteWatching(_ id: String, title: String, poster: String?, kind: String, ext: String?) {
+        // Stesso id ma di un altro server: è un altro video.
+        if let old = resumeMeta[id], !isMine(id, old) { resume[id] = nil; resumeMeta[id] = nil }
         var m = resumeMeta[id] ?? ResumeMeta(title: title, poster: poster, kind: kind, ext: ext)
+        if m.seen == nil { m.seen = isWatched(id) }
+        m.scope = owner(id)
         m.title = title
         if let poster, !poster.isEmpty { m.poster = poster }
         m.kind = kind
@@ -555,7 +617,7 @@ final class AppState: ObservableObject {
     func continueWatching(kind: String) -> [(key: String, meta: ResumeMeta)] {
         resumeMeta
             .filter { k, m in
-                m.kind == kind && (resume[k] ?? 0) >= 30 &&
+                m.kind == kind && isMine(k, m) && (resume[k] ?? 0) >= 30 &&
                 (m.duration <= 0 || m.seconds < m.duration * 0.95)
             }
             .sorted { $0.value.updatedAt > $1.value.updatedAt }
@@ -566,8 +628,9 @@ final class AppState: ObservableObject {
     /// Film/episodio guardato fino in fondo (o quasi): a fine visione il player
     /// azzera la ripresa lasciando la durata. Serve a "Elimina tutti i guardati".
     func isWatched(_ id: String) -> Bool {
-        guard let m = resumeMeta[id], m.duration > 0 else { return false }
+        guard let m = resumeMeta[id], m.duration > 0, isMine(id, m) else { return false }
         let pos = resume[id] ?? 0
+        if let seen = m.seen { return pos >= m.duration * 0.95 || (seen && pos < 30) }
         return pos < 5 ? m.seconds <= 0 : pos >= m.duration * 0.95
     }
 
@@ -583,9 +646,9 @@ final class AppState: ObservableObject {
 
     private func persistResume() {
         defaults.set(resume, forKey: "resume")
-        // Tiene solo le ultime 60 voci.
-        if resumeMeta.count > 60 {
-            let keep = resumeMeta.sorted { $0.value.updatedAt > $1.value.updatedAt }.prefix(60)
+        // Tiene le ultime 400 voci: servono anche alle spunte "vista" delle puntate.
+        if resumeMeta.count > 400 {
+            let keep = resumeMeta.sorted { $0.value.updatedAt > $1.value.updatedAt }.prefix(400)
             resumeMeta = Dictionary(uniqueKeysWithValues: keep.map { ($0.key, $0.value) })
         }
         if let d = try? JSONEncoder().encode(resumeMeta) { defaults.set(d, forKey: "resumeMeta") }
@@ -731,6 +794,12 @@ final class AppState: ObservableObject {
             defaults.removeObject(forKey: "hiddenCats.\(scope).\(k.rawValue)")
             defaults.removeObject(forKey: "catOrder.\(scope).\(k.rawValue)")
         }
+        for n in ["likes", "listOrder"] { defaults.removeObject(forKey: "pf.\(n).\(scope)") }
+        // Puntate viste: valgono per il server, si tolgono solo con il suo ultimo account.
+        let server = Self.serverScope(of: acc)
+        if !savedAccounts.contains(where: { Self.serverScope(of: $0) == server }) {
+            for n in ["episodes", "dismissed"] { defaults.removeObject(forKey: "pf.\(n).\(server)") }
+        }
     }
 
     private func rememberAccount(_ acc: XtreamAccount) {
@@ -763,8 +832,14 @@ final class AppState: ObservableObject {
     /// Chiave dell'account attivo (server+utente, senza password): la stessa della cache del catalogo.
     var listScope: String {
         guard let acc = account else { return "nessuno" }
-        return Self.scope(for: acc)
+        // Si legge di continuo (ripresa, liste): l'impronta si calcola una volta per account.
+        let raw = "\(acc.server)|\(acc.username)"
+        if let m = scopeMemo, m.raw == raw { return m.scope }
+        let s = Self.scope(for: acc)
+        scopeMemo = (raw: raw, scope: s)
+        return s
     }
+    private var scopeMemo: (raw: String, scope: String)?
 
     static func scope(for acc: XtreamAccount) -> String {
         let raw = Data("\(acc.server.lowercased())|\(acc.username)".utf8)
@@ -877,6 +952,7 @@ final class AppState: ObservableObject {
         loadPersisted()
         adultUnlocked = false
         reloadAccountLists()
+        PlatformStore.shared.reloadSaved()
         objectWillChange.send()
     }
     // MARK: - Siri, Comandi Rapidi e link tecno:// (deep link)
@@ -887,6 +963,8 @@ final class AppState: ObservableObject {
     @Published var pendingSearch: String?
     /// Apri la Guida TV sopra la scheda Live TV ("Apri la guida", widget).
     @Published var pendingOpenGuide = false
+    /// Cartella da mostrare in Live TV ("Riguarda" dalla Home). Si azzera appena usata.
+    @Published var pendingLiveCategory: String?
     /// L'istanza attiva (una sola, creata dall'App): la usano gli App Intents.
     static weak var current: AppState?
 

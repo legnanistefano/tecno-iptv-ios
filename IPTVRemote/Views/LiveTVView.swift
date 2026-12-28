@@ -128,6 +128,12 @@ struct LiveTVView: View {
             }
         }
         .task { if case .idle = state { await load() } }
+        // "Riguarda" dalla Home: la cartella dei replay del fornitore.
+        .onReceive(app.$pendingLiveCategory) { id in
+            guard let id else { return }
+            Task { @MainActor in app.pendingLiveCategory = nil }
+            search = ""; onlyFav = false; selectedCat = id
+        }
         // "Apri la guida" (Siri, widget): la Guida TV sopra la lista dei canali.
         .onReceive(app.$pendingOpenGuide) { open in
             guard open else { return }

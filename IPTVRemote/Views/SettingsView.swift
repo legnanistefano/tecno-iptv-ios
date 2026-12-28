@@ -108,6 +108,8 @@ struct SettingsView: View {
                 ChannelPreviewSettingsSection()
                 // <<< onda5-social
 
+                HomeSettingsSection()
+
                 Section("Preferiti") {
                     row("Elementi salvati", "\(app.favorites.count)")
                 }

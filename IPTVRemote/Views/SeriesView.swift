@@ -255,6 +255,7 @@ struct SeriesDetailView: View {
                     url: url,
                     resumeKey: key,
                     onStart: {
+                        noteForPlatforms(ep)
                         app.noteWatching(key, title: "\(seriesName) · \(name)", poster: poster,
                                          kind: "ep", ext: ext)
                     }
@@ -263,8 +264,23 @@ struct SeriesDetailView: View {
         }
     }
 
+    /// Collega la puntata alla sua serie: "Continua a guardare" e i download delle piattaforme la ritrovano.
+    private func noteForPlatforms(_ ep: XtreamEpisode) {
+        let all = bySeason.flatMap { $0.items }
+        let i = all.firstIndex { $0.id == ep.id }
+        let after: XtreamEpisode? = i.flatMap { $0 + 1 < all.count ? all[$0 + 1] : nil }
+        func ref(_ e: XtreamEpisode, next: String?) -> EpRef {
+            EpRef(seriesID: series.seriesId, seriesName: series.name, season: e.season ?? 0, number: e.episodeNum ?? 0,
+                  name: PText.episode(e.title), minutes: e.durationSecs.flatMap { $0 >= 60 ? $0 / 60 : nil }, image: e.image, next: next)
+        }
+        var list = [(key: "ep:\(ep.id)", ref: ref(ep, next: after.map { "ep:\($0.id)" }))]
+        if let after { list.append((key: "ep:\(after.id)", ref: ref(after, next: nil))) }
+        PlatformStore.shared.note(list)
+    }
+
     private func startDownload(_ ep: XtreamEpisode) {
         guard let url = app.client?.playbackURL(episode: ep) else { return }
+        noteForPlatforms(ep)
         downloads.start(id: "ep:\(ep.id)",
                         title: ep.title ?? "\(series.name) · Ep. \(ep.episodeNum ?? 0)",
                         poster: series.cover, remoteURL: url, ext: ep.containerExtension)

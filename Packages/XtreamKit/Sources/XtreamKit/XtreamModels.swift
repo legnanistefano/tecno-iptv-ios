@@ -154,11 +154,14 @@ public struct XtreamVODStream: Decodable, Identifiable, Sendable {
     public let directSource: String?
     /// Link diretto delle voci delle liste M3U (chiave "m3u_url", mai inviata dai server Xtream).
     public let m3uURL: String?
+    /// Aggiunto al catalogo (epoch).
+    public let added: Int?
 
     public var id: String { streamId }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Key.self)
+        added = c.flexInt(.added)
         streamId = c.flexString(.streamId) ?? ""
         name = c.flexString(.name) ?? ""
         icon = c.flexString(.icon)
@@ -170,7 +173,7 @@ public struct XtreamVODStream: Decodable, Identifiable, Sendable {
         m3uURL = c.flexString(.m3uURL)
     }
     enum Key: String, CodingKey {
-        case name, rating
+        case name, rating, added
         case streamId = "stream_id"
         case icon = "stream_icon"
         case categoryId = "category_id"
@@ -190,6 +193,15 @@ public struct XtreamSeries: Decodable, Identifiable, Sendable {
     public let categoryId: String?
     public let plot: String?
     public let rating: String?
+    // Campi usati dalle schermate delle piattaforme (get_series li manda già nella lista).
+    public let genre: String?
+    public let cast: String?
+    public let director: String?
+    public let releaseDate: String?
+    /// Prima immagine di sfondo orizzontale (URL completo).
+    public let backdrop: String?
+    /// Ultima modifica (epoch): le novità del fornitore.
+    public let lastModified: Int?
 
     public var id: String { seriesId }
 
@@ -201,11 +213,27 @@ public struct XtreamSeries: Decodable, Identifiable, Sendable {
         categoryId = c.flexString(.categoryId)
         plot = c.flexString(.plot)
         rating = c.flexString(.rating)
+        genre = c.flexString(.genre)
+        cast = c.flexString(.cast)
+        director = c.flexString(.director)
+        releaseDate = c.flexString(.releaseDate) ?? c.flexString(.releaseDateSnake)
+        lastModified = c.flexInt(.lastModified)
+        // backdrop_path: array di stringhe (anche con null) oppure stringa singola.
+        var back: String?
+        if let arr = try? c.decodeIfPresent([String?].self, forKey: .backdropPath) {
+            back = arr.compactMap { $0 }.first
+        } else {
+            back = c.flexString(.backdropPath)
+        }
+        backdrop = back.flatMap { XtreamMediaDetails.imageURL($0) }
     }
     enum Key: String, CodingKey {
-        case name, cover, plot, rating
+        case name, cover, plot, rating, genre, cast, director, releaseDate
         case seriesId = "series_id"
         case categoryId = "category_id"
+        case releaseDateSnake = "release_date"
+        case lastModified = "last_modified"
+        case backdropPath = "backdrop_path"
     }
 }
 
@@ -348,7 +376,7 @@ public struct XtreamMediaDetails: Decodable, Sendable {
     }
 
     /// URL immagine completo: i percorsi TMDB relativi ("/abc.jpg") diventano assoluti.
-    private static func imageURL(_ s: String) -> String? {
+    static func imageURL(_ s: String) -> String? {
         let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
         if t.isEmpty || t.lowercased() == "null" { return nil }
         if t.hasPrefix("//") { return "https:" + t }
@@ -431,9 +459,19 @@ public struct XtreamEpisode: Decodable, Identifiable {
     public let season: Int?
     public let containerExtension: String?
     public let directSource: String?
+    // Dall'oggetto "info" della puntata (nil se il server non lo manda).
+    public let plot: String?
+    public let image: String?
+    public let durationSecs: Int?
+    public let releaseDate: String?
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Key.self)
+        let i = try? c.nestedContainer(keyedBy: InfoKey.self, forKey: .info)
+        plot = i?.flexString(.plot)
+        image = i?.flexString(.movieImage).flatMap { XtreamMediaDetails.imageURL($0) }
+        durationSecs = i?.flexInt(.durationSecs)
+        releaseDate = i?.flexString(.releasedate) ?? i?.flexString(.releaseDate)
         id = c.flexString(.id) ?? ""
         title = c.flexString(.title)
         episodeNum = c.flexInt(.episodeNum)
@@ -441,8 +479,14 @@ public struct XtreamEpisode: Decodable, Identifiable {
         containerExtension = c.flexString(.containerExtension)
         directSource = c.flexString(.directSource)
     }
+    enum InfoKey: String, CodingKey {
+        case plot, releasedate
+        case movieImage = "movie_image"
+        case durationSecs = "duration_secs"
+        case releaseDate = "release_date"
+    }
     enum Key: String, CodingKey {
-        case id, title, season
+        case id, title, season, info
         case episodeNum = "episode_num"
         case containerExtension = "container_extension"
         case directSource = "direct_source"

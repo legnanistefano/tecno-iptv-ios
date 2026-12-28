@@ -5,6 +5,8 @@ import XtreamKit
 /// Visibile in tutte le schede finché il mini è attivo.
 struct MiniPlayerOverlay: View {
     @ObservedObject var center: MiniPlayerCenter
+    /// Altezza della barra in basso (tab bar di iOS: 49 pt), con un piccolo margine.
+    var lift: CGFloat = 55
 
     var body: some View {
         ZStack(alignment: .bottom) {
@@ -16,17 +18,17 @@ struct MiniPlayerOverlay: View {
             }
         }
         .animation(.spring(response: 0.35, dampingFraction: 0.85), value: center.session?.id)
-        // Sopra la tab bar (49 pt) con un piccolo margine.
-        .padding(.bottom, 55)
+        .padding(.bottom, lift)
         .ignoresSafeArea(.keyboard)
     }
 
     /// Schermo intero riaperto dal mini: adotta lo stesso lettore VLC (niente riapertura).
-    static func restoredPlayer(_ s: MiniPlayerSession) -> PlayerView {
+    static func restoredPlayer(_ s: MiniPlayerSession) -> some View {
         PlayerView(url: s.url, title: s.title, live: s.live, resumeKey: s.resumeKey,
                    channels: s.channels, channelIndex: s.channelIndex,
                    episodes: s.episodes, episodeIndex: s.episodeIndex,
                    adoptedPlayer: s.controller)
+            .environment(\.playerSkin, s.skin)
     }
 }
 

@@ -31,7 +31,10 @@ struct IPTVRemoteApp: App {
                 // >>> onda5-mini
                 // Logout o cambio account: il mini-lettore si ferma.
                 .onChange(of: app.phase) { p in
-                    if p != .loggedIn { MiniPlayerCenter.shared.stop() }
+                    if p != .loggedIn {
+                        MiniPlayerCenter.shared.stop()
+                        PlatformStore.shared.reset()
+                    }
                 }
                 .onChange(of: app.listScope) { _ in MiniPlayerCenter.shared.stop() }
                 // <<< onda5-mini

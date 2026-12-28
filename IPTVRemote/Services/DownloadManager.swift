@@ -34,6 +34,8 @@ struct DownloadItem: Identifiable, Codable, Equatable {
     var queuedAt: Date? = nil
     /// true se il task è partito nella sessione "solo Wi-Fi" (per mostrare "In attesa del Wi-Fi").
     var wifiOnly: Bool? = nil
+    /// Server da cui arriva (impronta; nil nei vecchi indici): lo stesso id su un altro server è un altro video.
+    var scope: String? = nil
 
     /// Percorso assoluto ricostruito OGNI VOLTA da `fileName`: la sandbox dell'app
     /// cambia a ogni reinstallazione/aggiornamento, quindi non si salva mai assoluto.
@@ -244,6 +246,7 @@ final class DownloadManager: NSObject, ObservableObject {
             state: .queued, fractionCompleted: 0, receivedBytes: 0, totalBytes: -1,
             errorMessage: nil, addedAt: Date())
         it.title = title; it.poster = poster; it.remoteURL = remoteURL; it.fileName = name
+        it.scope = AppState.current?.resumeScope
 
         guard availableBytes() > minFreeBytes else {
             it.state = .failed
@@ -719,6 +722,15 @@ final class DownloadManager: NSObject, ObservableObject {
               let decoded = try? JSONDecoder().decode([DownloadItem].self, from: data) else { return }
         // Tieni i completati solo se il file c'è ancora (l'utente può averlo tolto da "File").
         items = decoded.filter { $0.state != .completed || FileManager.default.fileExists(atPath: $0.fileURL.path) }
+        // Download fatti prima che si salvasse il server: si ricava dall'indirizzo (".../movie/utente/..."). Solo id
+        // numerici: quelli delle liste M3U hanno indirizzi qualunque.
+        for i in items.indices where items[i].scope == nil {
+            guard let id = items[i].id.split(separator: ":").last, Int(id) != nil else { continue }
+            let u = items[i].remoteURL.absoluteString
+            if let r = u.range(of: "/movie/") ?? u.range(of: "/series/") {
+                items[i].scope = AppState.fingerprint(String(u[..<r.lowerBound]))
+            }
+        }
     }
 
     private func save() {

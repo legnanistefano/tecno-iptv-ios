@@ -12,6 +12,7 @@ struct DownloadsView: View {
     @State private var playing: PlayTarget?
     @State private var usage: DownloadManager.StorageUsage?
     @State private var askDeleteWatched = false
+    @Environment(\.dismiss) private var dismiss
 
     /// Cosa riprodurre: un download o una registrazione (sempre file locali).
     private enum PlayTarget: Identifiable {
@@ -78,6 +79,7 @@ struct DownloadsView: View {
             .navigationTitle("Download")
             .settingsToolbar()
             .toolbar {
+                ToolbarItem(placement: .confirmationAction) { Button("Fine") { dismiss() } }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Menu {
                         Toggle(isOn: $downloads.wifiOnly) {

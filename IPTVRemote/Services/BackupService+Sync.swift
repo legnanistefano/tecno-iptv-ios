@@ -31,6 +31,10 @@ struct DeviceSyncReport: Equatable {
     var movies = 0
     var episodes = 0
     var otherResume = 0
+    /// Titoli già visti fino in fondo.
+    var seen = 0
+    /// Voti, ordine della lista e puntate delle piattaforme.
+    var platformData = false
     var recents = 0
     var hiddenCategories = 0
     var categoryOrders = 0
@@ -38,7 +42,7 @@ struct DeviceSyncReport: Equatable {
 
     var isEmpty: Bool {
         favorites == 0 && movies == 0 && episodes == 0 && otherResume == 0 && recents == 0
-            && hiddenCategories == 0 && categoryOrders == 0
+            && hiddenCategories == 0 && categoryOrders == 0 && seen == 0 && !platformData
     }
 
     var message: String {
@@ -55,6 +59,8 @@ struct DeviceSyncReport: Equatable {
         if episodes > 0 { resume.append(episodes == 1 ? "1 episodio" : "\(episodes) episodi") }
         if otherResume > 0 { resume.append(otherResume == 1 ? "1 titolo" : "\(otherResume) titoli") }
         if !resume.isEmpty { parts.append(resume.joined(separator: " e ") + " da riprendere") }
+        if seen > 0 { parts.append(seen == 1 ? "1 titolo già visto" : "\(seen) titoli già visti") }
+        if platformData { parts.append("voti e liste delle piattaforme") }
         if recents > 0 { parts.append(recents == 1 ? "1 canale recente" : "\(recents) canali recenti") }
         if hiddenCategories > 0 {
             parts.append(hiddenCategories == 1 ? "1 categoria nascosta" : "\(hiddenCategories) categorie nascoste")
@@ -183,14 +189,18 @@ extension BackupService {
         }
         if let data = values[BackupKeys.resumeMeta]?.dataValue,
            let meta = try? JSONDecoder().decode([String: ResumeMeta].self, from: data) {
-            r.movies = meta.values.filter { $0.kind == "movie" }.count
-            r.episodes = meta.values.filter { $0.kind == "ep" }.count
-            r.otherResume = meta.count - r.movies - r.episodes
+            let open = meta.values.filter { $0.inProgress }
+            r.movies = open.filter { $0.kind == "movie" }.count
+            r.episodes = open.filter { $0.kind == "ep" }.count
+            r.otherResume = open.count - r.movies - r.episodes
+            r.seen = meta.values.filter { $0.seen == true && !$0.inProgress }.count
         } else if let secs = values[BackupKeys.resume]?.numberDict {
             r.otherResume = secs.count
         }
         for (k, v) in values {
             if k.hasPrefix(BackupKeys.recentPrefix) { r.recents += v.stringArray?.count ?? 0 }
+            if k.hasPrefix("pf.likes."), !(v.numberDict?.isEmpty ?? true) { r.platformData = true }
+            if k.hasPrefix("pf.listOrder."), !(v.stringArray?.isEmpty ?? true) { r.platformData = true }
             if k.hasPrefix(BackupKeys.hiddenPrefix) { r.hiddenCategories += v.stringArray?.count ?? 0 }
             if k.hasPrefix(BackupKeys.orderPrefix), !(v.stringArray?.isEmpty ?? true) { r.categoryOrders += 1 }
         }

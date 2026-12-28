@@ -6,7 +6,7 @@ import XtreamKit
 ///   tecno://live/<streamId>   avvia quel canale (scheda Live TV)
 ///   tecno://live/last         avvia l'ultimo canale guardato
 ///   tecno://live              apre la scheda Live TV
-///   tecno://tab/<live|film|serie|cerca|download|guida>
+///   tecno://tab/<home|live|film|serie|cerca|download|guida>
 ///                             apre la scheda (guida = Live TV + Guida TV)
 ///   tecno://cerca?q=<testo>   cerca il testo nella scheda Cerca
 ///   tecno://guida             come tecno://tab/guida
@@ -18,7 +18,7 @@ import XtreamKit
 enum DeepLinkRouter {
 
     /// Schede raggiungibili con tecno://tab/<nome>.
-    static let tabNames: Set<String> = ["live", "film", "serie", "cerca", "download", "guida"]
+    static let tabNames: Set<String> = ["home", "live", "film", "serie", "cerca", "download", "guida"]
 
     /// Gestisce un link tecno://; restituisce false se non lo riconosce.
     @discardableResult

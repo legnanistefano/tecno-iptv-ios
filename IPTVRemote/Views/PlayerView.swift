@@ -50,6 +50,11 @@ struct PlayerView: View {
     @EnvironmentObject var app: AppState
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
+    /// Aperto da una piattaforma: comandi con il suo aspetto e schermo in orizzontale.
+    @Environment(\.playerSkin) private var skin
+    @State private var skinHold = false
+    /// Chiesto dai comandi di una piattaforma: in verticale il video sta in alto, sotto l'orologio.
+    @State private var skinVideoTop = false
     @StateObject private var vlc: VLCController
     /// Lettore già avviato (multischermo → schermo intero): niente riapertura dello stesso flusso.
     private let adoptedPlayer: VLCController?
@@ -113,6 +118,8 @@ struct PlayerView: View {
     // Episodi
     @State private var currentResumeKey: String?
     @State private var epIndex = 0
+    /// Puntata scelta dall'elenco (nil = la successiva).
+    @State private var epTarget: Int?
     @State private var nextCountdown: Int?
     @State private var nextTask: Task<Void, Never>?
     @State private var currentEnded = false         // il contenuto attuale è arrivato alla fine
@@ -208,7 +215,11 @@ struct PlayerView: View {
         GeometryReader { geo in
             ZStack {
                 Color.black.ignoresSafeArea()
-                VLCVideoSurface(controller: vlc).ignoresSafeArea()
+                VLCVideoSurface(controller: vlc)
+                    .frame(maxWidth: .infinity, maxHeight: videoOnTop(geo) ? geo.size.width * 9 / 16 : .infinity)
+                    .padding(.top, videoOnTop(geo) ? max(geo.safeAreaInsets.top, 12) : 0)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                    .ignoresSafeArea()
                 // >>> onda5-player
                 if vlc.audioOnly && !inSystemPlayer {
                     AudioOnlyBackdrop(title: currentTitle, subtitle: nowOnAir?.title)
@@ -220,15 +231,20 @@ struct PlayerView: View {
                 gestureLayer(geo)
                 statusOverlay
 
-                if let hud { hudView(hud) }
-                if seekFlash != 0 { seekFlashView(geo) }
-                if let toast { toastView(toast) }
                 topLeadingOverlay
                 if let start = recStart { recBadge(start) }
 
-                if showControls {
-                    controls(geo).transition(.opacity)
+                if showControls || pageStays(geo) {
+                    if let skin {
+                        skin.platform.app.controls(skinContext(skin, geo)).transition(.opacity)
+                    } else {
+                        controls(geo).transition(.opacity)
+                    }
                 }
+                // Sopra i comandi: in verticale la pagina di una piattaforma li coprirebbe. Non prendono tocchi.
+                if let hud { hudView(hud) }
+                if seekFlash != 0 { seekFlashView(geo) }
+                if let toast { toastView(toast) }
                 if let n = nextCountdown, hasNextEpisode {
                     nextEpisodeCard(n, geo).transition(.opacity).zIndex(5)
                 }
@@ -266,7 +282,7 @@ struct PlayerView: View {
                         onCancel: {
                             vpnGate = false
                             // Sull'episodio successivo "Annulla" chiude solo l'avviso, non il player.
-                            if vpnGateNext { vpnGateNext = false } else { dismiss() }
+                            if vpnGateNext { vpnGateNext = false; epTarget = nil } else { dismiss() }
                         }
                     )
                     .transition(.opacity)
@@ -275,6 +291,10 @@ struct PlayerView: View {
             }
             .onChange(of: geo.size) { _ in
                 // Dopo una rotazione ricalcola il ritaglio di "Riempi".
+                guard vlc.fit == .fill else { return }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { vlc.applyVideoFit(.fill) }
+            }
+            .onChange(of: skinVideoTop) { _ in
                 guard vlc.fit == .fill else { return }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { vlc.applyVideoFit(.fill) }
             }
@@ -715,11 +735,7 @@ struct PlayerView: View {
                     }
                 }
                 // <<< onda5-player
-                Button {
-                    // Stesse regole di AirPlay: canale Xtream in HLS, altrimenti il flusso in riproduzione.
-                    let src = (live && index < channels.count) ? app.client?.castURL(live: channels[index]) : vlc.sourceURL
-                    chromecast = ChromecastLaunch(url: src ?? vlc.sourceURL ?? url, start: live ? 0 : vlc.currentSeconds)
-                } label: {
+                Button { openChromecast() } label: {
                     Label("Trasmetti a Chromecast", systemImage: "tv.and.mediabox")
                 }
                 Button { toggleInfo() } label: {
@@ -910,13 +926,114 @@ struct PlayerView: View {
         .accessibilityLabel(label)
     }
 
+    // MARK: - comandi delle piattaforme
+
+    /// Video in alto con la pagina sotto: nascosti i comandi, la pagina resta.
+    private func pageStays(_ geo: GeometryProxy) -> Bool {
+        skin != nil && videoOnTop(geo) && !vpnGate && airPlay == nil && pipLaunch == nil
+    }
+    private func videoOnTop(_ geo: GeometryProxy) -> Bool { skinVideoTop && geo.size.height > geo.size.width }
+
+    private func skinContext(_ skin: PlayerSkin, _ geo: GeometryProxy) -> PlayerSkinContext {
+        let ins = geo.safeAreaInsets
+        let channel = live && index < channels.count ? channels[index] : nil
+        let now = nowOnAir
+        let channelName: String = channel.map { PlatformBuilder.channelName($0.name) } ?? currentTitle
+        // Valori con il loro tipo, uno per volta: dentro la chiamata il compilatore ci metterebbe troppo.
+        let progress: Double?, name: String, detail: String?, elapsed: String, total: String
+        if live {
+            progress = now?.progress(at: Date().addingTimeInterval(-behindLive()))
+            name = now?.title ?? channelName
+            detail = now == nil ? nil : channelName
+            elapsed = now.map { Fmt.clock($0.start) } ?? ""
+            total = now.map { Fmt.clock($0.stop) } ?? ""
+        } else {
+            progress = isScrubbing ? scrubValue : vlc.position
+            name = skin.heading ?? currentTitle
+            detail = skin.heading == nil ? nil : currentTitle
+            elapsed = vlc.elapsed
+            total = PlayerSkinContext.clock(vlc.durationSeconds)
+        }
+        let previous: Bool = !live && epIndex > 0 && !episodes.isEmpty
+        let after: EPGProgram? = channel.flatMap { app.epg.next(for: $0.epgChannelId) }
+        let margins = EdgeInsets(top: max(ins.top, 12), leading: max(ins.leading, 18), bottom: max(ins.bottom, 14), trailing: max(ins.trailing, 18))
+        return PlayerSkinContext(
+            platform: skin.platform, app: app, title: skin.title,
+            name: name, detail: detail,
+            live: live, playing: vlc.playing, waiting: vlc.buffering || vlc.failed, shown: showControls,
+            position: progress,
+            elapsed: elapsed, remaining: live ? "" : vlc.remaining, total: total,
+            duration: live ? 0 : vlc.durationSeconds, seekable: !live && vlc.seekable,
+            hasNext: hasNextEpisode, hasPrevious: previous,
+            episodes: episodes, episodeIndex: epIndex, channels: channels, channelIndex: index,
+            nextProgram: after,
+            canRestartLive: canCatchup && now != nil, behindLive: isTimeshifted,
+            rate: vlc.rate, recording: vlc.recording, canMinimize: canMinimize,
+            insets: margins,
+            close: { dismiss() },
+            toggle: { vlc.toggle(); scheduleHide() },
+            skip: { s in vlc.skip(s); scheduleHide() },
+            scrub: { p in
+                if let p { isScrubbing = true; scrubValue = p; return }
+                guard isScrubbing else { return }
+                vlc.seek(fraction: scrubValue)
+                isScrubbing = false
+                scheduleHide()
+            },
+            next: { playNextEpisode() },
+            previous: { playEpisode(at: epIndex - 1) },
+            playEpisode: { i in skinHold = false; playEpisode(at: i) },
+            restart: {
+                if live {
+                    guard canCatchup, let p = nowOnAir else { return }
+                    playArchive(from: p.start, message: "Dall'inizio del programma")
+                } else {
+                    vlc.seek(seconds: 0)
+                    showToast("Dall'inizio")
+                }
+                scheduleHide()
+            },
+            goLive: { returnToLive(); scheduleHide() },
+            zap: { d in zap(d) },
+            showChannels: { showChannelList.toggle(); scheduleHide() },
+            record: { toggleRecording() },
+            tracks: { showTracks = true },
+            tuning: { showTuning = true },
+            setRate: { r in vlc.setRate(r); showToast("Velocità \(PlayerSkinContext.label(r))"); scheduleHide() },
+            airPlay: { startAirPlay() },
+            chromecast: { openChromecast() },
+            pip: { startPiP() },
+            minimize: { minimize() },
+            fit: { vlc.toggleFillFit(); showToast(vlc.fit.label); scheduleHide() },
+            hold: { on in skinHold = on; if on { hideTask?.cancel() } else { scheduleHide() } },
+            say: { t in showToast(t) },
+            videoOnTop: { on in if skinVideoTop != on { skinVideoTop = on } },
+            leave: { r in
+                PlatformStore.shared.leavePlayer(to: r, on: skin.platform)
+                dismiss()
+            })
+    }
+
+    /// Un episodio qualunque della coda (elenco episodi nei comandi delle piattaforme).
+    private func playEpisode(at i: Int) {
+        guard !live, !vpnGate, episodes.indices.contains(i), i != epIndex else { return }
+        epTarget = i
+        playNextEpisode()
+    }
+
+    private func openChromecast() {
+        // Stesse regole di AirPlay: canale Xtream in HLS, altrimenti il flusso in riproduzione.
+        let src = (live && index < channels.count) ? app.client?.castURL(live: channels[index]) : vlc.sourceURL
+        chromecast = ChromecastLaunch(url: src ?? vlc.sourceURL ?? url, start: live ? 0 : vlc.currentSeconds)
+    }
+
     // MARK: - lista canali laterale
 
     private func channelPanel(_ geo: GeometryProxy) -> some View {
         HStack(spacing: 0) {
             Color.black.opacity(0.001)
                 .ignoresSafeArea()
-                .onTapGesture { showChannelList = false }
+                .onTapGesture { showChannelList = false; scheduleHide() }
             ScrollViewReader { proxy in
                 List {
                     ForEach(Array(channels.enumerated()), id: \.offset) { i, ch in
@@ -1185,7 +1302,7 @@ struct PlayerView: View {
         guard didBegin else { return }
         // Visto fino in fondo: niente ripresa a fine titoli la prossima volta.
         if let k = currentResumeKey, vlc.durationSeconds > 0 {
-            app.setResume(k, seconds: 0, duration: vlc.durationSeconds)
+            app.markWatched(k, duration: vlc.durationSeconds)
             app.commitResume()
             currentEnded = true
         }
@@ -1224,13 +1341,14 @@ struct PlayerView: View {
 
     /// Passa all'episodio successivo della coda (fine puntata, "Guarda ora" o pulsante).
     private func playNextEpisode(skipVPN: Bool = false) {
-        guard hasNextEpisode, !vpnGate else { return }
+        let target = epTarget ?? epIndex + 1
+        guard !live, episodes.indices.contains(target), !vpnGate else { return }
         cancelNextEpisode()
         // Controllo VPN anche qui: l'episodio successivo può essere in streaming
         // anche se quello attuale era un file scaricato (o la VPN si è spenta nel frattempo).
         if !skipVPN {
             let vpn = VPNMonitor.shared
-            if vpn.needsGate(for: episodes[epIndex + 1].url) && (vpn.mode == .block || !vpnWarned) {
+            if vpn.needsGate(for: episodes[target].url) && (vpn.mode == .block || !vpnWarned) {
                 vpnWarned = true
                 vlc.pause()
                 showControls = false
@@ -1245,7 +1363,8 @@ struct PlayerView: View {
             if s > 5 { app.setResume(k, seconds: s, duration: vlc.durationSeconds) }
         }
         app.commitResume()
-        epIndex += 1
+        epIndex = target
+        epTarget = nil
         let next = episodes[epIndex]
         next.onStart()
         currentTitle = next.title
@@ -1566,6 +1685,13 @@ struct PlayerView: View {
     private func startPlayback() {
         guard !started else { return }
         started = true
+        if skin != nil, UIDevice.current.userInterfaceIdiom == .phone {
+            landscape = true                    // teardown rimette il verticale
+            OrientationLock.set(.landscape)
+        } else if PlatformStore.shared.open != nil {
+            // Comandi normali sopra una piattaforma (che sta solo in verticale): qui si ruota come sempre.
+            OrientationLock.set(.allButUpsideDown)
+        }
         // >>> onda5-mini
         // Prima di agganciare le chiusure al lettore: il mini stacca le sue.
         continuingFromMini = MiniPlayerCenter.shared.consumeClaim(vlc)
@@ -1747,7 +1873,8 @@ struct PlayerView: View {
             channels: channels, channelIndex: i,
             episodes: episodes, episodeIndex: epIndex,
             sleepDeadline: sleepDeadline,
-            sleepFollowsPlayback: follows)
+            sleepFollowsPlayback: follows,
+            skin: skin)
         dismiss()
     }
     // <<< onda5-mini
@@ -1786,6 +1913,7 @@ struct PlayerView: View {
 
     private func toggleControls() {
         if showChannelList { showChannelList = false; return }
+        skinHold = false
         showControls.toggle()
         if showControls { scheduleHide() }
     }
@@ -1794,7 +1922,7 @@ struct PlayerView: View {
         hideTask?.cancel()
         hideTask = Task {
             try? await Task.sleep(nanoseconds: 4_500_000_000)
-            if !Task.isCancelled && !isScrubbing && !showChannelList { showControls = false }
+            if !Task.isCancelled && !isScrubbing && !showChannelList && !skinHold { showControls = false }
         }
     }
 }
@@ -1990,9 +2118,20 @@ struct SystemVolumeView: UIViewRepresentable {
 /// L'AppDelegate restituisce `mask` come orientamenti consentiti.
 enum OrientationLock {
     static var mask: UIInterfaceOrientationMask = .allButUpsideDown
+    /// Orientamenti fuori dal lettore: solo verticale mentre è aperta una piattaforma.
+    private static var free: UIInterfaceOrientationMask = .allButUpsideDown
+    /// Cresce a ogni `set`: uno sblocco in attesa non deve raddrizzare un lettore riaperto subito dopo.
+    private static var turn = 0
+
+    static func portraitOnly(_ on: Bool) {
+        guard UIDevice.current.userInterfaceIdiom == .phone else { return }
+        free = on ? .portrait : .allButUpsideDown
+        if on { set(.portrait) } else { unlock() }
+    }
 
     static func set(_ m: UIInterfaceOrientationMask) {
         mask = m
+        turn += 1
         guard let scene = UIApplication.shared.connectedScenes
             .compactMap({ $0 as? UIWindowScene }).first else { return }
         for w in scene.windows { w.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations() }
@@ -2001,8 +2140,10 @@ enum OrientationLock {
 
     /// Torna alla rotazione libera (dopo aver chiuso il player).
     static func unlock() {
+        let asked = turn
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
-            mask = .allButUpsideDown
+            guard asked == turn else { return }
+            mask = free
             guard let scene = UIApplication.shared.connectedScenes
                 .compactMap({ $0 as? UIWindowScene }).first else { return }
             for w in scene.windows { w.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations() }

@@ -331,7 +331,7 @@ window.Novita = function (T) {
         if (F.storico) { // nessuno pubblica le date di arrivo: si tiene l'elenco di ieri e si guarda cosa c'è in più oggi
           var had = old.ids ? {} : null, all = [], miss = false, t = dIt(Date.now()); if (had) old.ids.split(',').forEach(function (x) { had[x] = 1; });
           for (var j = 0; j < 2; j++) {
-            var k = ['movie', 'tv'][j], fix = { sort_by: k === 'movie' ? 'primary_release_date.asc' : 'first_air_date.asc' }, first = await slow(k, 1, fix), tot = Math.min(500, first.total_pages), got = first.results, n = 2; // ordine fisso: per popolarità i titoli cambiano pagina mentre si legge
+            var k = ['movie', 'tv'][j], fix = { sort_by: k === 'movie' ? 'title.asc' : 'name.asc' }, first = await slow(k, 1, fix), tot = Math.min(500, first.total_pages), got = first.results, n = 2; // ordine per nome: per popolarità i titoli cambiano pagina mentre si legge, per data quelli senza data si ripetono
             var run = async function () { while (n <= tot) { var d = await slow(k, n++, fix); got = got.concat(d.results); } };
             await Promise.all([run(), run(), run(), run()]); var one = {}; got = got.filter(function (x) { return !one[x.id] && (one[x.id] = true); });
             if (got.length < first.total_results * 0.97 && tot < 500) throw new Error('catalogo letto solo in parte'); if (got.length < first.total_results) miss = true; got.forEach(function (x) { all.push([k, x]); });
@@ -519,10 +519,18 @@ var nov = newsList(s, 'nov'), usc = newsList(s, 'usc');
   function kindLine(s, x) { // la frase sopra il titolo in evidenza
     return !x.d ? (x.n ? 'Numero ' + x.n + ' in Italia' : '') : x.e ? 'Disponibile fino ' + art('al', x.d) : x.or ? 'Prima TV ' + art('il', x.d) : x.d > dIt(Date.now()) ? 'Arriva ' + art('il', x.d) : x.v ? 'Visto in catalogo per la prima volta ' + art('il', x.d) : x.u ? 'Annunciato per ' + art('il', x.d) : x.sa ? 'In catalogo ' + art('dal', x.d) : 'Arrivato ' + art('il', x.d);
   }
+  /** TV LG: apre un'altra app della TV. */
+  function lgOpen(id, params, no) {
+    try {
+      var b = new window.PalmServiceBridge(); b.onservicecallback = function (m) { try { if (JSON.parse(m).returnValue === false) no(); } catch (e) {} };
+      b.call('luna://com.webos.applicationManager/launch', JSON.stringify({ id: id, params: params }));
+    } catch (e) { no(); }
+  }
   /** Apre sulla TV l'app della piattaforma. I codici delle app non sono scritti qui: si cerca il nome tra quelle installate. */
   function openApp(s) {
     var re = new RegExp(s.tv || '^' + plain(s.nome).replace(/[^a-z0-9 ]/g, '\\$&'), 'i');
     function no() { toast('Su questa TV non trovo l’app di ' + s.nome, 4000); }
+    if (T.lg) { lgOpen('com.webos.app.browser', { target: s.web }, function () { toast('Non riesco ad aprire ' + s.nome + ' su questa TV', 4000); }); return; } // LG non dice quali app ci sono: si apre il sito nel browser della TV
     try { tizen.application.getAppsInfo(function (l) { var a = l.filter(function (x) { return re.test(plain(x.name)); })[0]; if (!a) return no(); tizen.application.launch(a.id, function () {}, no); }, no); } catch (e) { no(); }
   }
 
@@ -573,6 +581,7 @@ var nov = newsList(s, 'nov'), usc = newsList(s, 'usc');
   function mins(n) { var h = Math.floor(n / 60), m = n % 60; return h ? h + ' h' + (m ? ' ' + pad2(m) + ' min' : '') : m + ' min'; }
   function trailer(key) { // apre l'app YouTube della TV; Indietro riporta qui
     function no() { toast('Non riesco ad aprire YouTube su questa TV', 4000); }
+    if (T.lg) { lgOpen('youtube.leanback.v4', { contentTarget: 'https://www.youtube.com/tv?v=' + key }, no); return; }
     try {
       var c = new tizen.ApplicationControl('http://tizen.org/appcontrol/operation/default', null, null, null, [new tizen.ApplicationControlData('PAYLOAD', [JSON.stringify({ values: 'v=' + key })])]);
       tizen.application.launchAppControl(c, '9Ur5IzDKqV.TizenYouTube', function () {}, no);

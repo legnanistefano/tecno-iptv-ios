@@ -2,7 +2,7 @@
    canali = nome dei canali delle liste che appartengono alla piattaforma; cartelle = lo stesso, per nome della cartella; tv = nome dell’app sulla TV;
    fonti.tmdb = nome della piattaforma nell’elenco italiano di TMDB (il codice lo cerca l’app); fonti.storico = nessuno dà le date di arrivo: si confronta il catalogo di ogni giorno.
    partite = campionati che DAZN trasmette per intero (diritti verificati il 1º gennaio 2027); la chiave 123 è quella pubblica di TheSportsDB.
-   Le fonti di base sono le stesse di android/app/src/main/assets/phone/servizi.json. */
+   Lo usano tutte le versioni: TV, iPhone, Linux e Android. */
 window.TECNO_SERVIZI = {
   "verificato": "2027-01-01",
   "partite": {"chiave": "123", "nota": "Campionati trasmessi per intero da DAZN in Italia nel 2026/27.", "nomi": {"Inter Milan": "Inter", "AC Milan": "Milan", "Hellas Verona": "Verona"}, "campionati": [{"id": 4332, "nome": "Serie A", "sport": "Calcio"}, {"id": 4394, "nome": "Serie B", "sport": "Calcio"}, {"id": 4335, "nome": "LaLiga", "sport": "Calcio"}]},

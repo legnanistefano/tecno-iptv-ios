@@ -80,7 +80,7 @@ private func kindName(_ t: PTitle) -> String { t.isSeries && !t.kindLabel.isEmpt
 /// "Serie TV · Dramma · Avventura"
 private func kindLine(_ t: PTitle, _ genres: [String]? = nil) -> String {
     var parts: [String?] = [kindName(t)]
-    parts.append(contentsOf: (genres ?? t.genres).prefix(2))
+    for g in (genres ?? t.genres).prefix(2) { parts.append(g) }
     return PFmt.join(parts, " · ")
 }
 /// Scritte di un titolo ufficiale nell'immagine grande: "Arrivato il…" o "Numero 1 in Italia", poi la trama.

@@ -54,6 +54,26 @@ enum PrimeApp: PlatformApp {
 
 // MARK: - pezzi
 
+/// Che cosa dicono le fonti ufficiali di un titolo, anche di uno delle liste.
+private extension PlatformSession {
+    private func official(_ t: PTitle, in id: String) -> PTitle? {
+        show(id)?.titles.first { x in t.real.map { x.real?.key == $0.key } ?? (own(x) == t) }
+    }
+    /// Posto nella Top 10 ufficiale.
+    func place(_ t: PTitle) -> Int? { (official(t, in: "topfilm") ?? official(t, in: "topserie"))?.rank }
+    /// Arrivato da poco sulla piattaforma (non nelle liste).
+    func isFresh(_ t: PTitle) -> Bool { official(t, in: "nov").map { !($0.real?.says.hasPrefix("Annunciato") ?? false) } ?? false }
+    /// Risultati di ricerca: prima i titoli delle liste, poi quelli ufficiali che lì non ci sono.
+    func find(_ q: String) -> [PTitle] {
+        let l = data.search(q), words = PText.key(q).split(separator: " ").map(String.init)
+        guard !words.isEmpty else { return [] }
+        var seen = Set(l.map { $0.id })
+        return l + shows.flatMap { $0.titles }.filter { t in
+            words.allSatisfy { t.searchKey.contains($0) } && seen.insert(own(t)?.id ?? PTitle.bare(t.id)).inserted
+        }
+    }
+}
+
 /// Riga in alto: freccia, titolo, trasmetti, profilo. Sta sopra la pagina che scorre.
 private struct Head<L: View>: View {
     let s: PlatformSession
@@ -164,12 +184,16 @@ private struct Wide: View {
                     .padding(.leading, side).padding(.trailing, end).padding(.bottom, bottom)
             }
             .overlay(alignment: .bottomTrailing) { Own() }
+            .overlay(alignment: .topTrailing) {
+                if t.real?.mine == true { PIcon("play", 10).padding(.leading, 1).frame(width: 20, height: 20).background(.black.opacity(0.65), in: Circle()).padding(6) }
+            }
+            .task(id: t.id) { if let r = t.real, !r.ready { RealNews.shared.fill(r.platform, r.key) } }
     }
 }
 
 /// Locandina verticale o immagine larga.
 private struct Card: View {
-    let s: PlatformSession
+    @ObservedObject var s: PlatformSession
     let t: PTitle
     var shape: PArt.Shape = .poster
     var width: CGFloat? = 117
@@ -179,7 +203,7 @@ private struct Card: View {
         HoldButton(tap: { s.show(t) }, hold: { openMenu(s, t) }) {
             art
                 .overlay(alignment: .topTrailing) {
-                    if badge && t.isNew {
+                    if badge, t.real == nil, s.isFresh(t) {
                         Text("NOVITÀ").font(.system(size: 10, weight: .bold)).foregroundStyle(.black)
                             .padding(.horizontal, 6).padding(.vertical, 3)
                             .background(Color.white, in: UnevenRoundedRectangle(bottomLeadingRadius: 4))
@@ -189,14 +213,15 @@ private struct Card: View {
                 .frame(width: width)
                 .clipShape(RoundedRectangle(cornerRadius: Look.radius))
         }
-        .accessibilityLabel(PFmt.join([number.map { "Numero \($0)" }, t.name], ", "))
+        .accessibilityLabel(PFmt.join([number.map { "Numero \($0)" }, t.name, t.note, t.real?.mine == true ? "nelle tue liste" : nil], ", "))
     }
     @ViewBuilder private var art: some View {
-        if shape == .poster { PArt(title: t).overlay(alignment: .bottomTrailing) { Own() } } else { Wide(t: t) }
+        // Dove c'è la data in fondo alla locandina, la scritta non ci sta.
+        if shape == .poster { PArt(title: t).overlay(alignment: .bottomTrailing) { if (t.note ?? "").isEmpty { Own() } } } else { Wide(t: t) }
     }
 }
 
-/// Numeri della Top 10: solo il contorno.
+/// Numeri della Top 10 ufficiale: solo il contorno.
 @MainActor private enum Digits {
     private static var made: [Int: UIImage] = [:]
     static func image(_ n: Int) -> UIImage {
@@ -248,10 +273,7 @@ private struct Line<C: View>: View {
     }
 }
 
-@MainActor private func sub(_ t: PTitle, _ m: PTitleModel? = nil) -> String {
-    let seasons = m.flatMap { $0.loaded ? $0.seasons.count : nil }
-    return PFmt.join([t.year, t.isSeries ? (seasons.map(PFmt.seasons) ?? "Serie TV") : "Film"])
-}
+@MainActor private func sub(_ t: PTitle) -> String { PFmt.join([t.year, t.isSeries ? "Serie TV" : t.kindLabel, t.real?.says]) }
 
 /// Riga con immagine larga a sinistra: La mia lista, Scarica, risultati.
 private struct Row: View {
@@ -261,7 +283,7 @@ private struct Row: View {
     var note: String?
     var action: (() -> Void)?
     /// Film: i tre puntini al posto della freccia.
-    private var dots: Bool { !t.isSeries && action == nil }
+    @MainActor private var dots: Bool { !t.isSeries && action == nil && !s.outside(t) }
     var body: some View {
         HStack(spacing: 0) {
             HoldButton(scale: 0.98, tap: { if let action { action() } else { s.show(t) } }, hold: { openMenu(s, t) }) { content }
@@ -274,7 +296,7 @@ private struct Row: View {
         HStack(spacing: 12) {
             Wide(t: t, font: .system(size: 13, weight: .bold))
                 .overlay(alignment: .bottomLeading) {
-                    if !t.isSeries {
+                    if !t.isSeries, !s.outside(t) {
                         PIcon("play", 11).foregroundStyle(.black).padding(.leading, 1).frame(width: 24, height: 24)
                             .background(.white, in: Circle()).padding(.leading, 7).padding(.bottom, 34)
                     }
@@ -294,16 +316,20 @@ private struct Row: View {
 
 /// Foglio nero con le azioni di un titolo, alto quanto le sue voci.
 @MainActor private func openMenu(_ s: PlatformSession, _ t: PTitle, resume: PResume? = nil) {
+    // Titolo ufficiale che nelle liste non c'è: non ha azioni, solo la sua scheda.
+    guard let own = s.own(t) else { s.show(t); return }
     var rows: CGFloat = 6
     if (s.resume(of: t)?.fraction ?? 0) > 0 { rows += 1 }
     if resume != nil { rows += 1 }
     let height: CGFloat = 104 + rows * 50
-    s.present([.height(height)]) { MenuSheet(s: s, m: s.store.model(for: t), resume: resume) }
+    s.present([.height(height)]) { MenuSheet(s: s, m: s.store.model(for: own), shown: t, resume: resume) }
 }
 
 private struct MenuSheet: View {
     @ObservedObject var s: PlatformSession
     @ObservedObject var m: PTitleModel
+    /// Quello toccato: può essere il titolo ufficiale di `m`.
+    let shown: PTitle
     /// Aperto da «Continua a guardare»: si può togliere da lì.
     var resume: PResume?
 
@@ -325,7 +351,7 @@ private struct MenuSheet: View {
                 if begun { item("restart", code.map { "\($0) dall’inizio" } ?? "Dall’inizio") { s.play(t, fromStart: true) } }
                 item(s.inList(t) ? "check" : "plus", "La mia lista") { s.toggleList(t) }
                 item(d?.state == .completed ? "check" : "tray", downloadText(d, code)) { download() }
-                item("ban", "Nascondi questo video") { s.hide(t) }
+                item("ban", "Nascondi questo video") { s.hide(t); if shown != t { s.hide(shown) } }
                 PShare(title: t) { line("share", "Condividi") }
                 item("info", "Vedi dettagli") { s.show(t) }
                 if let resume { item("x", "Togli da Continua a guardare") { s.removeResume(resume) } }
@@ -404,6 +430,7 @@ private struct HomeTab: View {
             }
             .id(filter + (genre ?? ""))
         }
+        .onChange(of: s.hero.isEmpty) { _ in page = 0 }
     }
 
     private var chips: some View {
@@ -437,48 +464,74 @@ private struct HomeTab: View {
     }
 
     @ViewBuilder private var rows: some View {
-        let best = s.data.top10, hero = Array(best.prefix(5)), res = s.resumes
+        let official = s.hero.filter { fits($0) }, hero = official.isEmpty ? Array(s.data.top10.prefix(5)) : official, res = s.resumes
+        // Il numero dei titoli cambia quando arrivano quelli ufficiali.
+        let at = min(page, max(hero.count - 1, 0))
         if !hero.isEmpty {
-            PCarousel(items: hero, height: PScreen.width * 0.6, page: $page) { t in
+            PCarousel(items: hero, height: PScreen.width * 0.6, page: Binding(get: { at }, set: { page = $0 })) { t in
                 Button { s.show(t) } label: {
                     Wide(t: t, font: .system(size: 27, weight: .heavy), side: 16, end: PScreen.width * 0.34, bottom: 14)
                 }
-                .buttonStyle(.plain).accessibilityLabel(t.name)
+                .buttonStyle(.plain).accessibilityLabel(PFmt.join([t.name, t.real?.says], ", "))
             }
-            VStack(alignment: .leading, spacing: 7) {
-                HStack(spacing: 7) {
-                    if s.data.ranked {
-                        Text("TOP 10").font(.system(size: 11, weight: .bold)).foregroundStyle(.black).padding(.horizontal, 6).padding(.vertical, 2)
-                            .background(Color.white, in: RoundedRectangle(cornerRadius: 3))
-                    }
-                    Text(s.data.ranked ? "Tra le più votate" : "In evidenza").font(.system(size: 13, weight: .semibold)).foregroundStyle(Color(hex: 0x56e08f))
-                }
-                Included()
-            }
-            .padding(.horizontal, 16).padding(.top, 10).frame(maxWidth: .infinity, alignment: .leading)
-            HeroDots(count: hero.count, page: page).padding(.top, 10)
+            under(hero[at])
+            HeroDots(count: hero.count, page: at).padding(.top, 10)
         }
         if !res.isEmpty {
             Line(title: "Continua a guardare") { ForEach(res) { r in ResumeCard(s: s, r: r) } }
         }
-        if best.count > 2, s.data.ranked {
-            Line(title: s.data.movies.isEmpty ? "Le 10 serie con il voto più alto" : "I 10 titoli con il voto più alto") {
-                ForEach(Array(best.enumerated()), id: \.element.id) { i, t in
-                    Ranked(s: s, t: t, number: i + 1)
-                }
-            }
-        }
+        PRealRows(s: s, titleFont: .system(size: 17, weight: .semibold), skip: unfit) { x in row(x) }
         if let first = res.first {
             let l = s.data.similar(to: first.title, limit: 15)
             if !l.isEmpty { Line(title: "Perché hai guardato «\(first.title.name)»") { ForEach(l) { Card(s: s, t: $0) } } }
         }
-        let more = Array(s.data.series.prefix(30))
-        if !more.isEmpty { Line(title: "Serie TV che potrebbero piacerti") { ForEach(more) { Card(s: s, t: $0) } } }
+        own
         ForEach(s.data.genres.prefix(5)) { g in
             // La Home resta aperta, con il filtro su quel genere.
             Line(title: g.name, action: { filter = "Serie TV"; genre = g.name }) { ForEach(g.titles.prefix(20)) { Card(s: s, t: $0) } }
         }
+        PRealRows(s: s, part: .rest, titleFont: .system(size: 17, weight: .semibold), skip: unfit) { x in row(x) }
         if filter == "Serie TV" { grid(s.data.series, "Tutte le serie") }
+    }
+    /// Con il filtro «Serie TV» restano solo le serie, anche fra i titoli ufficiali.
+    private func fits(_ t: PTitle) -> Bool { filter != "Serie TV" || t.isSeries }
+    private var unfit: Set<String> { filter.isEmpty ? [] : Set(s.shows.filter { !$0.titles.contains { fits($0) } }.map { $0.id }) }
+    private func row(_ x: RealShow) -> some View {
+        let l = x.titles.filter { fits($0) }
+        return Line(title: x.title) {
+            if x.ranked {
+                ForEach(Array(l.enumerated()), id: \.element.id) { i, t in Ranked(s: s, t: t, number: t.rank ?? i + 1) }
+            } else { ForEach(l) { Card(s: s, t: $0) } }
+        }
+    }
+    /// File fatte con le liste dell'utente.
+    @ViewBuilder private var own: some View {
+        let movies = Array(s.data.movies.prefix(30)), series = Array(s.data.series.prefix(30)), best = s.data.top10.filter { fits($0) }
+        if !movies.isEmpty, filter.isEmpty { Line(title: "Ultimi film arrivati nelle tue liste", action: { filter = "Film" }) { ForEach(movies) { Card(s: s, t: $0) } } }
+        if !series.isEmpty { Line(title: "Ultime serie TV arrivate nelle tue liste") { ForEach(series) { Card(s: s, t: $0) } } }
+        if best.count > 2, s.data.ranked { Line(title: "I più votati nelle tue liste") { ForEach(best) { Card(s: s, t: $0) } } }
+    }
+    /// Sotto l'immagine grande: che cosa dice la fonte e dove si guarda.
+    private func under(_ t: PTitle) -> some View {
+        let says = t.real?.says ?? ""
+        return VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 7) {
+                if s.place(t) != nil {
+                    Text("TOP 10").font(.system(size: 11, weight: .bold)).foregroundStyle(.black).padding(.horizontal, 6).padding(.vertical, 2)
+                        .background(Color.white, in: RoundedRectangle(cornerRadius: 3))
+                }
+                Text(says.isEmpty ? "In evidenza" : says).font(.system(size: 13, weight: .semibold)).foregroundStyle(Color(hex: 0x56e08f)).lineLimit(1).minimumScaleFactor(0.8)
+            }
+            if s.outside(t) {
+                // Alto 44 per il dito, ma occupa quanto l'altra riga: la pagina non salta da un titolo all'altro.
+                Button { s.play(t) } label: {
+                    HStack(spacing: 6) { PIcon("play", 13); Text(s.playLabel(t, "Riproduci")).font(.system(size: 14, weight: .medium)) }
+                        .frame(height: 44).contentShape(Rectangle())
+                }
+                .buttonStyle(PPress()).frame(height: 17)
+            } else { Included().frame(height: 17) }
+        }
+        .padding(.horizontal, 16).padding(.top, 10).frame(maxWidth: .infinity, alignment: .leading)
     }
     private func grid(_ l: [PTitle], _ name: String) -> some View {
         VStack(alignment: .leading, spacing: 9) {
@@ -750,9 +803,9 @@ private struct FindTab: View {
     private var explore: some View {
         VStack(alignment: .leading, spacing: 0) {
             title("Altro da esplorare")
-            link("Serie aggiunte di recente") { s.push(.grid("Serie aggiunte di recente", Array(s.data.series.prefix(20)))) }
+            link("Ultime serie nelle tue liste") { s.push(.grid("Ultime serie nelle tue liste", Array(s.data.series.prefix(20)))) }
             link("Video da scaricare") { s.push(.grid("Video da scaricare", s.data.titles)) }
-            if s.data.ranked { link("I voti più alti") { s.push(.grid("I voti più alti", s.data.top10)) } }
+            if s.data.ranked { link("I più votati nelle tue liste") { s.push(.grid("I più votati nelle tue liste", s.data.top10)) } }
             if !s.data.genres.isEmpty {
                 title("Generi")
                 LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible())], spacing: 12) {
@@ -786,7 +839,7 @@ private struct FindTab: View {
 
     /// Le scelte di «Filtra» per questi risultati.
     private func options(_ l: [PTitle]) -> [String] {
-        let two = l.contains { $0.isSeries } && l.contains { !$0.isSeries }
+        let two = l.contains { $0.isSeries } && l.contains { $0.kindLabel == "Film" }
         let genres = Set(l.flatMap { $0.genres }).sorted()
         return ["Tutto"] + (two ? ["Serie TV", "Film"] : []) + genres
     }
@@ -794,13 +847,13 @@ private struct FindTab: View {
         switch pick {
         case "Tutto": return true
         case "Serie TV": return t.isSeries
-        case "Film": return !t.isSeries
+        case "Film": return t.kindLabel == "Film"
         default: return t.genres.contains(pick)
         }
     }
 
     @ViewBuilder private var results: some View {
-        let found = s.data.search(q)
+        let found = s.find(q)
         let l = found.filter { matches($0) }
         let o = options(found)
         HStack {
@@ -880,9 +933,9 @@ private struct TitlePage: View {
 
     @ViewBuilder private var info: some View {
         let r = resumeHere
-        let rank = s.data.ranked ? s.data.top10.firstIndex(of: t) : nil
-        if let rank { Text("N. \(rank + 1) tra le più votate").font(.system(size: 13)).foregroundStyle(Look.mute) }
-        else if t.isNew { Text(t.isSeries ? "Aggiunta di recente" : "Aggiunto di recente").font(.system(size: 13)).foregroundStyle(Look.mute) }
+        if let n = s.place(t) { Text("N. \(n) nella Top 10 in Italia").font(.system(size: 13)).foregroundStyle(Look.mute) }
+        else if s.isFresh(t) { Text("Novità di Prime Video").font(.system(size: 13)).foregroundStyle(Look.mute) }
+        else if t.isNew { Text("Tra gli ultimi arrivi nelle tue liste").font(.system(size: 13)).foregroundStyle(Look.mute) }
         Text(t.name).font(.system(size: 30, weight: .heavy)).lineLimit(3).minimumScaleFactor(0.7).padding(.top, 8).padding(.bottom, 10)
             .accessibilityAddTraits(.isHeader)
         if m.seasons.count > 1 {

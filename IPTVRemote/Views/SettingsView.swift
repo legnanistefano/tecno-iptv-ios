@@ -46,6 +46,7 @@ struct SettingsView: View {
                 // >>> onda5-player
                 PlayerAudioSettingsSection()
                 SubtitleSettingsSection()
+                RealKeysSection()
                 // <<< onda5-player
                 // >>> onda5-system: Live Activity / Dynamic Island e widget con i programmi.
                 SystemFeaturesSection()

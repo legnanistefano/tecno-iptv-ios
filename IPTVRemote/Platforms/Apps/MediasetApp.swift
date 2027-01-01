@@ -67,7 +67,7 @@ enum MediasetApp: PlatformApp {
         if id.hasPrefix("r|"), let row = MsRow(rawValue: String(id.dropFirst(2))) {
             return AnyView(MsGridPage(s: s, name: row.title, text: row.text, row: row, titles: []))
         }
-        if id.hasPrefix("eps|"), let t = s.store.title(String(id.dropFirst(4))) {
+        if id.hasPrefix("eps|"), let t = s.store.find(String(id.dropFirst(4))) {
             return AnyView(MsEpisodesPage(s: s, m: s.store.model(for: t)))
         }
         switch id {
@@ -83,15 +83,16 @@ enum MediasetApp: PlatformApp {
 
 /// Le file con una pagina propria.
 private enum MsRow: String {
-    case best, seen, fresh, moment, all, crime, love, doc, kids, list
+    case best, fresh, moment, all, crime, love, doc, kids, list
 
-    var title: String {
+    /// Senza i voti del fornitore non si può parlare di «più votati».
+    @MainActor private var voted: Bool { PlatformStore.shared.data(.mediaset)?.ranked ?? false }
+    @MainActor var title: String {
         switch self {
-        case .best: return "Da non perdere"
-        case .seen: return "I più visti del giorno"
-        case .fresh: return "Appena arrivate"
-        case .moment: return "Fiction e Serie Tv del momento"
-        case .all: return "Le serie di Mediaset Infinity"
+        case .best: return voted ? "I più votati nelle tue liste" : "Dalle tue liste"
+        case .fresh: return "Ultimi arrivi nelle tue liste"
+        case .moment: return "I più nuovi nelle tue liste"
+        case .all: return "Tutti i titoli nelle tue liste"
         case .crime: return "Gialli e thriller"
         case .love: return "Storie d'amore e commedie"
         case .doc: return "Documentari"
@@ -99,13 +100,13 @@ private enum MsRow: String {
         case .list: return "I tuoi programmi e serie TV"
         }
     }
-    var text: String? {
+    @MainActor var text: String? {
         switch self {
-        case .best: return "Le serie con i voti più alti, tutte in una pagina."
-        case .seen: return "Il fornitore non dà gli ascolti: qui l'ordine è quello dei voti."
-        case .fresh: return "Le ultime serie aggiunte al catalogo."
+        case .best: return voted ? "L'ordine è quello dei voti dati dal tuo fornitore: non è la classifica degli ascolti." : nil
+        case .fresh: return "Gli ultimi titoli aggiunti dal tuo fornitore."
+        case .moment: return "In ordine di anno, dal più nuovo."
         case .crime: return "Indagini, segreti e colpi di scena: le serie da guardare con la luce accesa."
-        case .love: return "Incontri, famiglie e commedie leggere, dalle storie di sempre a quelle appena arrivate."
+        case .love: return "Incontri, famiglie e commedie leggere, dalle storie di sempre a quelle più nuove."
         case .doc: return "Persone, mestieri e natura raccontati da vicino."
         case .kids: return "Cartoni e avventure per i più piccoli."
         case .list: return "Tutte le serie che hai salvato."
@@ -123,7 +124,7 @@ private enum MsRow: String {
     }
     @MainActor func titles(_ s: PlatformSession) -> [PTitle] {
         switch self {
-        case .best, .seen: return s.data.top10
+        case .best: return s.data.top10
         case .fresh: return s.data.recent
         case .all: return s.data.titles
         case .list: return s.myList
@@ -237,6 +238,7 @@ private struct MsLine<C: View>: View {
     }
 }
 private struct MsTitle: View {
+    @MainActor static var font: Font { Look.font(PScreen.width <= 350 ? 17 : 20) }
     let title: String
     var open: (() -> Void)?
     var body: some View {
@@ -248,7 +250,7 @@ private struct MsTitle: View {
                 .buttonStyle(PPress()).padding(.vertical, -9)
             } else { Text(title) }
         }
-        .font(Look.font(PScreen.width <= 350 ? 17 : 20)).padding(.horizontal, Look.side)
+        .font(Self.font).padding(.horizontal, Look.side)
         .frame(maxWidth: .infinity, alignment: .leading).accessibilityAddTraits(.isHeader)
     }
 }
@@ -260,16 +262,18 @@ private struct MsPoster: View {
     var note: String?
     /// false = riempie la colonna.
     var fixed = true
+    private var place: String? { t.rank.map { "Numero \($0) in Italia" } }
+    private var line: String { [place, note, t.plot, t.genres.first, t.kindLabel].lazy.compactMap { $0 }.first { !$0.isEmpty } ?? " " }
     var body: some View {
         Button { s.show(t) } label: {
             VStack(alignment: .leading, spacing: 0) {
                 PArt(title: t).aspectRatio(2 / 3, contentMode: .fit).clipShape(RoundedRectangle(cornerRadius: 4))
                 Text(t.name).font(Look.font(16)).lineLimit(1).padding(.top, 8)
-                Text(note ?? t.plot ?? t.genres.first ?? " ").font(Look.font(13, "Regular")).foregroundStyle(Look.mute).lineLimit(1).padding(.top, 3)
+                Text(line).font(Look.font(13, "Regular")).foregroundStyle(Look.mute).lineLimit(1).padding(.top, 3)
             }
             .frame(width: fixed ? Look.width * 0.378 : nil, alignment: .leading).contentShape(Rectangle())
         }
-        .buttonStyle(PPress()).accessibilityLabel(t.name).pMenu(t, s, listName: "Le tue liste")
+        .buttonStyle(PPress()).accessibilityLabel(PFmt.join([t.name, place, t.note], ", ")).pMenu(t, s, listName: "Le tue liste")
     }
 }
 
@@ -299,6 +303,13 @@ private struct MsRowLine: View {
             }
         }
     }
+}
+
+/// Fila con i titoli ufficiali.
+private struct MsRealLine: View {
+    @ObservedObject var s: PlatformSession
+    let x: RealShow
+    var body: some View { MsLine(title: x.title) { ForEach(x.titles) { MsPoster(s: s, t: $0) } } }
 }
 
 private struct MsResumes: View {
@@ -391,6 +402,7 @@ private struct MsSlide: View {
     @ObservedObject var s: PlatformSession
     let t: PTitle
     static var height: CGFloat { PScreen.top + 354 }
+    private var facts: String { PFmt.join([t.year, t.kindLabel, t.genres.first], " | ") }
     var body: some View {
         ZStack(alignment: .bottom) {
             Button { s.show(t) } label: {
@@ -399,19 +411,21 @@ private struct MsSlide: View {
             .buttonStyle(.plain).accessibilityLabel("Apri \(t.name)")
             VStack(alignment: .leading, spacing: 0) {
                 Group {
+                    if let w = t.real?.says, !w.isEmpty { Text(w).font(Look.font(15, "DemiBold")).lineLimit(1).shadow(color: .black.opacity(0.7), radius: 3) }
                     Text(t.name).font(Look.font(44, "Bold")).lineLimit(2).minimumScaleFactor(0.55).shadow(color: .black.opacity(0.5), radius: 5)
                         .padding(.trailing, Look.width * 0.2)
-                    Text(t.plot ?? " ").font(Look.font(20, "Regular")).lineLimit(2, reservesSpace: true).padding(.top, 12).padding(.bottom, 13)
+                    Text(t.plot ?? (facts.isEmpty ? " " : facts)).font(Look.font(20, "Regular")).lineLimit(2, reservesSpace: true).padding(.top, 12).padding(.bottom, 13)
                 }
                 .allowsHitTesting(false)
                 HStack(spacing: 16) {
-                    MsButton(text: s.resume(of: t) == nil ? "Guarda" : "Riprendi") { s.play(t) }
-                    MsButton(text: "La mia lista", icon: s.inList(t) ? "check" : "plus", dark: true) { s.toggleList(t) }
+                    MsButton(text: s.playLabel(t, s.resume(of: t) == nil ? "Guarda" : "Riprendi")) { s.play(t) }
+                    if !s.outside(t) { MsButton(text: "La mia lista", icon: s.inList(t) ? "check" : "plus", dark: true) { s.toggleList(t) } }
                 }
             }
             .padding(.horizontal, Look.side).frame(maxWidth: .infinity, alignment: .leading)
         }
         .frame(height: Self.height)
+        .task(id: t.id) { if let r = t.real, !r.ready { RealNews.shared.fill(r.platform, r.key) } }
     }
 }
 
@@ -424,13 +438,16 @@ private struct MsHome: View {
     @State private var top = 0
 
     var body: some View {
+        let real = s.hero, stars = real.isEmpty ? Array(s.data.top10.prefix(5)) : real
         MsPage(scroll: scroll, style: .pic, top: top) { head } content: {
-            if s.data.top10.isEmpty { MsNothing(s: s) } else {
-                PCarousel(items: Array(s.data.top10.prefix(5)), height: MsSlide.height, page: $page) { MsSlide(s: s, t: $0).ignoresSafeArea() }     // le pagine non devono restringersi sotto l'orologio
+            if stars.isEmpty { MsNothing(s: s) } else {
+                // I titoli ufficiali arrivano dopo e possono essere di meno.
+                PCarousel(items: stars, height: MsSlide.height, page: Binding(get: { min(page, stars.count - 1) }, set: { page = $0 })) { MsSlide(s: s, t: $0).ignoresSafeArea() }     // le pagine non devono restringersi sotto l'orologio
             }
             Group {
-                MsRowLine(s: s, row: .best)
                 MsResumes(s: s)
+                PRealRows(s: s, inset: Look.side, titleFont: MsTitle.font) { MsRealLine(s: s, x: $0) }
+                MsRowLine(s: s, row: .best)
                 MsRowLine(s: s, row: .fresh)
                 MsBanner(s: s, t: s.data.top10.count > 6 ? s.data.top10[6] : nil)
             }
@@ -439,6 +456,7 @@ private struct MsHome: View {
                 MsRowLine(s: s, row: .love)
                 MsRowLine(s: s, row: .doc, wide: true)
                 MsRowLine(s: s, row: .kids)
+                PRealRows(s: s, part: .rest, inset: Look.side, titleFont: MsTitle.font) { MsRealLine(s: s, x: $0) }
             }
         }
         .onChange(of: s.scrollTop) { v in if s.tab == "home" { top = v } }
@@ -493,7 +511,7 @@ private struct MsSeriesTab: View {
     @State private var top = 0
     var body: some View {
         MsPage(scroll: scroll, style: .pic, top: top) { MsHead(s: s, title: "Fiction e Serie TV") } content: {
-            if let t = MsRow.moment.titles(s).first { MsSlide(s: s, t: t) } else { MsNothing(s: s) }
+            if let t = s.hero.first(where: { $0.kindLabel == "Serie" }) ?? MsRow.moment.titles(s).first { MsSlide(s: s, t: t) } else { MsNothing(s: s) }
             MsRowLine(s: s, row: .moment)
             MsRowLine(s: s, row: .all, wide: true)
             MsBanner(s: s, t: s.data.top10.count > 3 ? s.data.top10[3] : nil)
@@ -733,6 +751,11 @@ private struct MsField: View {
     }
 }
 
+/// Titoli ufficiali che l'utente non ha.
+@MainActor
+private func msOutside(_ q: String, _ s: PlatformSession) -> [PTitle] {
+    s.official(q, besides: Set(s.data.search(q).map { $0.id }))
+}
 private func msBlank(_ q: String) -> Bool { PText.key(q).trimmingCharacters(in: .whitespaces).isEmpty }
 
 private struct MsResults: View {
@@ -740,10 +763,10 @@ private struct MsResults: View {
     let q: String
     var body: some View {
         let key = PText.key(q).trimmingCharacters(in: .whitespaces)
-        let l = s.data.search(q)
+        let real = msOutside(q, s), l = s.data.search(q) + real
         let ch = s.data.channels.filter { PText.key(PFmt.join([$0.name, s.now($0)?.title])).contains(key) }
         if !l.isEmpty {
-            MsTitle(title: s.data.movies.isEmpty ? "Serie TV" : "Titoli").padding(.top, 38).padding(.bottom, 14)
+            MsTitle(title: s.data.movies.isEmpty && real.isEmpty ? "Serie TV" : "Titoli").padding(.top, 38).padding(.bottom, 14)
             LazyVGrid(columns: [GridItem(.flexible(), spacing: 17), GridItem(.flexible())], spacing: 24) {
                 ForEach(l) { MsPoster(s: s, t: $0, note: $0.genres.first ?? $0.year, fixed: false) }
             }
@@ -861,7 +884,7 @@ private struct MsGridPage: View {
         MsPage(scroll: scroll, style: all.isEmpty ? .flat : .pic) { MsHead(s: s, title: name) } content: {
             if let first = all.first {
                 PImage(url: first.backdrop ?? first.poster, size: "w1280") { PTone.color(first.name) }.overlay(fade).frame(height: PScreen.top + 236)
-                Text(text ?? "Fiction e serie TV del catalogo: scegli una copertina per aprire la pagina con tutte le puntate.")
+                Text(text ?? "Dalle tue liste: scegli una copertina per aprire la sua pagina.")
                     .font(Look.font(15, "Regular")).lineSpacing(1).padding(.horizontal, 20).padding(.top, 6).frame(maxWidth: .infinity, alignment: .leading)
                 sort
                 LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible())], spacing: 16) {
@@ -1570,7 +1593,7 @@ private struct MsBelowLive: View {
     @ViewBuilder private var most: some View {
         let l = best
         if !l.isEmpty {
-            MsLine(title: MsRow.seen.title, open: { c.leave(MsRow.seen.route) }) {
+            MsLine(title: MsRow.best.title, open: { c.leave(MsRow.best.route) }) {
                 ForEach(l) { t in
                     Button { c.leave(.title(t)) } label: { MsEpisodeCard(image: nil, title: t, name: t.name, minutes: nil, progress: 0) }
                         .buttonStyle(PPress())

@@ -116,7 +116,6 @@ final class PlatformStore: ObservableObject {
 
     /// Apre una piattaforma sopra Tecno; con `title` direttamente sulla scheda di quel titolo.
     func show(_ id: PlatformID, title: PTitle? = nil, route: PRoute? = nil, from: UnitPoint = .center) {
-        guard data(id) != nil else { return }
         openRoute = route ?? title.map { PRoute.title($0) }
         openFrom = from
         withAnimation(.spring(response: 0.34, dampingFraction: 0.9)) { open = id }
@@ -133,7 +132,7 @@ final class PlatformStore: ObservableObject {
             try? await Task.sleep(nanoseconds: 700_000_000)     // il lettore finisce di chiudersi
             if open == id, let session, session.id == id {
                 if session.path.last != route { session.push(route) }
-            } else if data(id) != nil {
+            } else {
                 show(id, route: route)
             }
         }
@@ -141,8 +140,29 @@ final class PlatformStore: ObservableObject {
 
     // MARK: catalogo
 
+    /// Le liste dell'utente hanno almeno una cartella di piattaforma.
+    var hasTitles: Bool { platforms.contains { !$0.titles.isEmpty } }
     func data(_ id: PlatformID) -> PlatformData? { platforms.first { $0.id == id } }
     func title(_ id: String) -> PTitle? { index[id] }
+
+    /// Titoli ufficiali di una piattaforma che l'utente ha in una cartella generale: nella pagina di quella
+    /// piattaforma riprendono, si salvano e si scaricano come gli altri. Il resto di Tecno li tratta come prima.
+    private var adopted: [String: PTitle] = [:]
+    private var adoptedBy: [PlatformID: Set<String>] = [:]
+    func adopt(_ list: [PTitle], on p: PlatformID) {
+        let new = list.filter { index[$0.id] == nil && adopted[$0.id] == nil }
+        for t in new { adopted[t.id] = t }
+        let ids = Set(list.map { $0.id })
+        guard !new.isEmpty || !ids.isSubset(of: adoptedBy[p] ?? []) else { return }
+        adoptedBy[p, default: []].formUnion(ids)
+        notes += 1
+    }
+    /// Come `title`, compresi quelli delle cartelle generali.
+    func find(_ id: String) -> PTitle? { index[id] ?? adopted[id] }
+    func belongs(_ id: String, to p: PlatformID) -> Bool {
+        adoptedBy[p]?.contains(id) == true || data(p)?.titles.contains { $0.id == id } == true
+    }
+    private func ids(of p: PlatformID) -> Set<String> { Set((data(p)?.titles ?? []).map { $0.id }).union(adoptedBy[p] ?? []) }
     /// La (prima) piattaforma che ha questo titolo.
     func platform(of id: String) -> PlatformID? { owner[id] }
 
@@ -152,7 +172,7 @@ final class PlatformStore: ObservableObject {
         enter(app)        // altro account: mai i titoli di quello di prima
         let token = UUID()
         loadToken = token
-        if platforms.isEmpty { loading = true }
+        if platforms.isEmpty || (!hasTitles && errorMessage != nil) { loading = true }
         errorMessage = nil
         defer { if loadToken == token { loading = false } }
         var seriesError: Error?
@@ -177,9 +197,9 @@ final class PlatformStore: ObservableObject {
             if app.isStale(.live) { _ = try? await app.live(force: true) }
             guard loadToken == token else { return }
             try await rebuild(app: app, token: token, force: false)
-            if loadToken == token, platforms.isEmpty, let seriesError { errorMessage = errorText(seriesError) }
+            if loadToken == token, !hasTitles, let seriesError { errorMessage = errorText(seriesError) }
         } catch {
-            if loadToken == token, platforms.isEmpty { errorMessage = errorText(error) }
+            if loadToken == token, !hasTitles { errorMessage = errorText(error) }
         }
     }
 
@@ -236,11 +256,22 @@ final class PlatformStore: ObservableObject {
         guard loadToken == token, app.listScope == scope else { return }
         signature = sign
         index = built.index; owner = built.owner; blocked = built.blocked
+        adopted = [:]; adoptedBy = [:]       // la pagina aperta li ricerca nelle liste nuove
         version += 1
         // Possono esserci puntate nuove: alla prossima apertura le schede si richiedono, intanto restano quelle di ora.
         for (id, m) in details { m.expire(index[id]) }
+        lastInput = ready; finder = nil
         platforms = built.list
-        if let o = open, data(o) == nil { open = nil }
+    }
+
+    private var lastInput: PlatformInput?
+    private var finder: Task<PFinder, Never>?
+    /// Tutti i film e le serie dell'utente per nome. Si prepara una volta sola, quando serve, lontano dallo schermo.
+    func allTitles() async -> PFinder? {
+        guard let lastInput else { return nil }
+        let t = finder ?? Task.detached(priority: .utility) { PFinder(lastInput) }
+        finder = t
+        return await t.value
     }
 
     private struct Built: Sendable {
@@ -265,7 +296,8 @@ final class PlatformStore: ObservableObject {
 
     /// Cambio account o uscita: niente dati dell'account di prima.
     func reset() {
-        loadToken = UUID()
+        loadToken = UUID(); lastInput = nil; finder = nil
+        adopted = [:]; adoptedBy = [:]
         platforms = []; index = [:]; owner = [:]; blocked = []; details = [:]; detailOrder = []
         signature = ""; hidden = []; open = nil; openRoute = nil; errorMessage = nil; loading = false
         scope = nil; server = nil; likes = [:]; listOrder = []; refs = [:]; dismissed = [:]; resumeCache = nil
@@ -305,8 +337,8 @@ final class PlatformStore: ObservableObject {
     /// Titoli salvati, l'ultimo aggiunto per primo. nil = di tutte le piattaforme.
     func list(app: AppState, platform: PlatformID? = nil) -> [PTitle] {
         let pos = Dictionary(listOrder.enumerated().map { ($0.element, $0.offset) }, uniquingKeysWith: { a, _ in a })
-        let own = platform.flatMap { data($0) }.map { Set($0.titles.map { $0.id }) }
-        return Set(app.favorites.compactMap { index[$0] })
+        let own = platform.map { ids(of: $0) }
+        return Set(app.favorites.compactMap { platform == nil ? index[$0] : find($0) })
             .filter { own?.contains($0.id) ?? true }
             .sorted { a, b in
                 let x = pos[a.id] ?? Int.max, y = pos[b.id] ?? Int.max
@@ -389,14 +421,14 @@ final class PlatformStore: ObservableObject {
         var bySeries: [String: [(key: String, ref: EpRef, meta: ResumeMeta)]] = [:]
         for (k, m) in app.resumeEntries {
             if m.kind == "movie" {
-                guard let t = index[k], app.resumePosition(k) >= 30, !app.isWatched(k) else { continue }
+                guard let t = find(k), app.resumePosition(k) >= 30, !app.isWatched(k) else { continue }
                 c.byID[k] = PResume(title: t, key: k, ref: nil, seconds: m.seconds, duration: m.duration, date: m.updatedAt)
-            } else if let r = refs[k], let t = index["series:\(r.seriesID)"] {
+            } else if let r = refs[k], let t = find("series:\(r.seriesID)") {
                 bySeries[t.id, default: []].append((key: k, ref: r, meta: m))
             }
         }
         for (id, list) in bySeries {
-            guard let t = index[id] else { continue }
+            guard let t = find(id) else { continue }
             c.byID[id] = pick(t, list.sorted { $0.meta.updatedAt > $1.meta.updatedAt }, app)
         }
         c.list = c.byID.values
@@ -432,9 +464,8 @@ final class PlatformStore: ObservableObject {
     /// Titoli iniziati, dal più recente, uno per serie. nil = di tutte le piattaforme.
     func resumes(app: AppState, platform: PlatformID? = nil) -> [PResume] {
         let all = cache(app).list
-        guard let platform else { return Array(all.prefix(30)) }
-        guard let d = data(platform) else { return [] }
-        let own = Set(d.titles.map { $0.id })
+        guard let platform else { return Array(all.filter { index[$0.id] != nil }.prefix(30)) }
+        let own = ids(of: platform)
         return Array(all.filter { own.contains($0.id) }.prefix(30))
     }
     /// Anche se il titolo è stato tolto da «Continua a guardare»: la sua scheda riprende lo stesso.
@@ -541,6 +572,7 @@ final class PTitleModel: ObservableObject {
     }
     /// Come `load`, ma se una scheda c'è già aspetta quella nuova al massimo 3 secondi, poi vale quella di prima.
     func ready(app: AppState) async {
+        if title.real != nil { return }
         guard loaded else { await load(app: app); return }
         guard stale else { return }
         Task { @MainActor in await load(app: app) }
@@ -571,6 +603,8 @@ final class PTitleModel: ObservableObject {
 
     /// Si può chiamare quante volte si vuole: una sola richiesta per volta.
     func load(app: AppState, force: Bool = false) async {
+        // Titolo ufficiale: il server dell'utente non lo conosce, la sua scheda la dà `RealNews`.
+        if title.real != nil { return }
         if loaded && !force && !stale { return }
         let quiet = loaded && !force
         if let task { await task.value; return }

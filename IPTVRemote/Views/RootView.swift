@@ -160,7 +160,7 @@ struct MainTabView: View {
     }
     private var miniLift: CGFloat {
         guard let id = platforms.open else { return 55 }
-        return id.app.barHeight + 6
+        return (platforms.session.flatMap { $0.id == id ? $0.look : nil } ?? id.app).barHeight + 6
     }
 
     /// Una scheda di Tecno deve vedersi: via la piattaforma aperta e il foglio dei download.

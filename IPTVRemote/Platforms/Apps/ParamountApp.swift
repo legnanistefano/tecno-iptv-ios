@@ -68,6 +68,31 @@ enum ParamountApp: PlatformApp {
     static func controls(_ c: PlayerSkinContext) -> AnyView { AnyView(Controls(c: c)) }
 }
 
+/// L'elenco può cambiare lunghezza mentre la pagina è aperta, quando arrivano i titoli ufficiali.
+private extension Binding where Value == Int {
+    func within(_ n: Int) -> Binding<Int> {
+        Binding<Int>(get: { wrappedValue < n ? wrappedValue : 0 }, set: { wrappedValue = $0 })
+    }
+}
+
+/// Che cosa dicono le fonti ufficiali di un titolo, anche di uno delle liste.
+private extension PlatformSession {
+    private func official(_ t: PTitle, in id: String) -> PTitle? {
+        show(id)?.titles.first { x in t.real.map { x.real?.key == $0.key } ?? (own(x) == t) }
+    }
+    /// Arrivato da poco sulla piattaforma (non nelle liste).
+    func isFresh(_ t: PTitle) -> Bool { official(t, in: "nov").map { !($0.real?.says.hasPrefix("Annunciato") ?? false) } ?? false }
+    /// Risultati di ricerca: prima i titoli delle liste, poi quelli ufficiali che lì non ci sono.
+    func find(_ q: String) -> [PTitle] {
+        let l = data.search(q), words = PText.key(q).split(separator: " ").map(String.init)
+        guard !words.isEmpty else { return [] }
+        var seen = Set(l.map { $0.id })
+        return l + shows.flatMap { $0.titles }.filter { t in
+            words.allSatisfy { t.searchKey.contains($0) } && seen.insert(own(t)?.id ?? PTitle.bare(t.id)).inserted
+        }
+    }
+}
+
 /// Pagine «Serie», «Novità»… e una per genere.
 private enum Hub {
     static let series = "Serie", movies = "Film", fresh = "Novità"
@@ -309,7 +334,7 @@ private struct Sleeve: View {
     @ObservedObject var s: PlatformSession
     let t: PTitle
     var width: CGFloat? = 102.5
-    /// Nastrino blu sugli ultimi arrivi.
+    /// Nastrino blu sulle novità ufficiali.
     var ribbon = false
     var number: Int?
     var body: some View {
@@ -318,12 +343,33 @@ private struct Sleeve: View {
                 .aspectRatio(2 / 3, contentMode: .fit)
                 .frame(width: width)
                 .clipShape(RoundedRectangle(cornerRadius: Look.radius))
-                .overlay(alignment: .topLeading) { if ribbon && t.isNew { Ribbon().padding(.top, 7) } }
+                .overlay(alignment: .topLeading) { if ribbon, s.isFresh(t) { Ribbon().padding(.top, 7) } }
                 .overlay(alignment: .topLeading) { if let number { Numeral(n: number).offset(x: -13, y: -14) } }
         }
         .buttonStyle(PPress())
-        .accessibilityLabel(PFmt.join([number.map { "Numero \($0)" }, t.name], ", "))
+        .accessibilityLabel(PFmt.join([number.map { "Numero \($0)" }, t.name, t.note, t.real?.mine == true ? "nelle tue liste" : nil], ", "))
         .pMenu(t, s)
+    }
+}
+/// Una sezione ufficiale: con i numeri se è una classifica.
+private struct RealLine: View {
+    @ObservedObject var s: PlatformSession
+    let x: RealShow
+    var body: some View {
+        if x.ranked {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(x.title).font(av(16, .demi)).padding(.horizontal, 16).accessibilityAddTraits(.isHeader)
+                PLine(spacing: Look.gap, inset: 0) {
+                    ForEach(Array(x.titles.enumerated()), id: \.element.id) { i, t in
+                        Sleeve(s: s, t: t, number: t.rank ?? i + 1).padding(.top, 14).padding(.leading, i == 0 ? 22 : 5)
+                    }
+                }
+                .padding(.top, -8)
+            }
+            .padding(.top, 24).frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            Line(title: x.title) { ForEach(x.titles) { t in Sleeve(s: s, t: t) } }
+        }
     }
 }
 private struct Ribbon: View {
@@ -450,7 +496,8 @@ private struct Wheel: View {
         }
         .frame(width: w + Look.gap, height: h)
         .frame(maxWidth: .infinity)
-        .id(titles.map { $0.id }.joined(separator: "|"))
+        // Senza i segni finali: quando arriva una locandina la ruota resta dov'è.
+        .id(titles.map { PTitle.bare($0.id) }.joined(separator: "|"))
     }
 }
 
@@ -569,7 +616,8 @@ private struct HeroCard: View {
             VStack(spacing: 0) {
                 VStack(spacing: 0) {
                     BigName(text: t.name, size: 38)
-                    Text("ORA IN STREAMING").font(av(10.5)).tracking(0.4).padding(.top, 13).padding(.bottom, 17)
+                    Text(t.real.map { $0.says.isEmpty ? " " : $0.says.uppercased() } ?? "ORA IN STREAMING").font(av(t.real == nil ? 10.5 : 12, t.real == nil ? .medium : .demi))
+                        .tracking(0.4).multilineTextAlignment(.center).lineLimit(2).padding(.top, 13).padding(.bottom, 17)
                 }
                 .allowsHitTesting(false)
                 buttons
@@ -579,22 +627,27 @@ private struct HeroCard: View {
         .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
         .shadow(color: .black.opacity(0.28), radius: 12, y: 8)
         .task(id: t.id) {
+            if let r = t.real, !r.ready { RealNews.shared.fill(r.platform, r.key) }
             tone = Tones.ready(t)
             tone = await Tones.find(t)
         }
     }
     private var buttons: some View {
         let inner: CGFloat = width * 0.904 - 8
-        let saved = s.inList(t)
+        let saved = s.inList(t), outside = s.outside(t)
         return HStack(spacing: 8) {
             Button { s.play(t) } label: {
-                Text(s.resume(of: t) == nil ? "GUARDA ORA" : "RIPRENDI").foregroundStyle(.black).modifier(KeyShape(width: inner * 0.385, color: .white))
+                Text(s.playLabel(t, s.resume(of: t) == nil ? "Guarda ora" : "Riprendi").uppercased()).foregroundStyle(.black)
+                    .modifier(KeyShape(width: outside ? inner + 8 : inner * 0.385, color: .white))
             }
             .buttonStyle(PPress(scale: 0.97))
-            Button { s.toggleList(t) } label: {
-                HStack(spacing: 8) { PIcon(saved ? "check" : "plus", 16); Text("LA MIA LISTA") }.modifier(KeyShape(width: inner * 0.615, color: .white.opacity(0.18)))
+            // In lista vanno solo i titoli dell'utente.
+            if !outside {
+                Button { s.toggleList(t) } label: {
+                    HStack(spacing: 8) { PIcon(saved ? "check" : "plus", 16); Text("LA MIA LISTA") }.modifier(KeyShape(width: inner * 0.615, color: .white.opacity(0.18)))
+                }
+                .buttonStyle(PPress(scale: 0.97)).accessibilityLabel(saved ? "Togli da La mia lista" : "Aggiungi a La mia lista")
             }
-            .buttonStyle(PPress(scale: 0.97)).accessibilityLabel(saved ? "Togli da La mia lista" : "Aggiungi a La mia lista")
         }
     }
     private struct KeyShape: ViewModifier {
@@ -624,16 +677,19 @@ private struct HomeTab: View {
     @State private var index = 0
 
     private var heads: [PTitle] {
+        let official = s.hero
+        if !official.isEmpty { return official }
         let l = s.data.recent.filter { $0.poster != nil }
         return Array((l.isEmpty ? s.data.recent : l).prefix(5))
     }
-    /// Titoli simili a quelli iniziati; se non ce ne sono, gli arrivi dopo le schede grandi.
+    /// Titoli simili a quelli iniziati.
     private var forYou: [PTitle] {
-        if let r = s.resumes.first {
-            let l = s.data.similar(to: r.title, limit: 20)
-            if l.count > 3 { return l }
-        }
-        let l = Array(s.data.titles.dropFirst(5).prefix(20))
+        let l = s.resumes.first.map { s.data.similar(to: $0.title, limit: 20) } ?? []
+        return l.count > 3 ? l : []
+    }
+    /// Gli arrivi nelle liste, senza quelli già nelle schede grandi.
+    private var arrived: [PTitle] {
+        let l = s.hero.isEmpty ? Array(s.data.titles.dropFirst(5).prefix(20)) : s.data.recent
         return l.isEmpty ? s.data.titles : l
     }
 
@@ -643,13 +699,14 @@ private struct HomeTab: View {
             Stage(s: s, tab: "home") { brand } content: {
                 VStack(spacing: 0) {
                     links.padding(.top, PScreen.top + 46).padding(.bottom, 6)
-                    if !l.isEmpty { Wheel(s: s, titles: l, width: size.width, index: $index) }
+                    if !l.isEmpty { Wheel(s: s, titles: l, width: size.width, index: $index.within(l.count)) }
                     rows
                 }
                 .background(alignment: .top) { if let t = l.indices.contains(index) ? l[index] : l.first { Backdrop(t: t) } }
             }
         }
         .onChange(of: l.count) { n in if index >= n { index = 0 } }
+        .onChange(of: s.hero.isEmpty) { _ in index = 0 }
     }
 
     private var brand: some View {
@@ -680,8 +737,10 @@ private struct HomeTab: View {
 
     @ViewBuilder private var rows: some View {
         let res = s.resumes
-        Line(title: "Potrebbe piacerti anche") { ForEach(forYou) { t in Sleeve(s: s, t: t) } }
         if !res.isEmpty { Line(title: "Continua a guardare") { ForEach(res.prefix(15)) { r in ResumeCard(s: s, r: r) } } }
+        PRealRows(s: s, titleFont: av(16, .demi)) { x in RealLine(s: s, x: x) }
+        if !forYou.isEmpty { Line(title: "Potrebbe piacerti anche") { ForEach(forYou) { t in Sleeve(s: s, t: t) } } }
+        Line(title: "Ultimi arrivi nelle tue liste") { ForEach(arrived) { t in Sleeve(s: s, t: t, ribbon: true) } }
         if !s.data.genres.isEmpty {
             Line(title: "Collezioni") {
                 ForEach(Array(s.data.genres.enumerated()), id: \.element.id) { i, g in
@@ -693,7 +752,8 @@ private struct HomeTab: View {
                 }
             }
         }
-        Line(title: s.data.movies.isEmpty ? "Le serie più recenti" : "I titoli più recenti") { ForEach(latest) { t in Sleeve(s: s, t: t, ribbon: true) } }
+        Line(title: s.data.movies.isEmpty ? "Le serie più recenti nelle tue liste" : "I titoli più recenti nelle tue liste") { ForEach(latest) { t in Sleeve(s: s, t: t, ribbon: true) } }
+        PRealRows(s: s, part: .rest, titleFont: av(16, .demi)) { x in RealLine(s: s, x: x) }
     }
     /// Per anno di uscita.
     private var latest: [PTitle] { Array(s.data.titles.sorted { ($0.year ?? "") > ($1.year ?? "") }.prefix(20)) }
@@ -713,7 +773,8 @@ private struct HubPage: View {
 
     var body: some View {
         let l = Hub.titles(name, s.data)
-        let heads = Hub.best(l, 5)
+        let official = name == Hub.fresh ? s.hero : []
+        let heads = official.isEmpty ? Hub.best(l, 5) : official
         Sized { size in
             Stage(s: s, limit: 6) { HStack(spacing: 0) { BackButton(s: s); Spacer(minLength: 0) }.padding(.leading, 1) } content: {
                 VStack(spacing: 0) {
@@ -722,8 +783,8 @@ private struct HubPage: View {
                             .padding(.horizontal, 15).frame(maxWidth: .infinity, minHeight: 50, alignment: .leading).contentShape(Rectangle())
                     }
                     .buttonStyle(PPress(scale: 0.99)).accessibilityHint("Vai a un'altra pagina").padding(.top, PScreen.top + 46)
-                    if heads.isEmpty { PEmpty(title: "Niente da mostrare") } else {
-                        Wheel(s: s, titles: heads, width: size.width, index: $index)
+                    if heads.isEmpty, name != Hub.fresh { PEmpty(title: "Niente da mostrare") } else {
+                        if !heads.isEmpty { Wheel(s: s, titles: heads, width: size.width, index: $index.within(heads.count)) }
                         if name == Hub.series { series(l) } else { all(l) }
                     }
                 }
@@ -731,22 +792,23 @@ private struct HubPage: View {
             }
         }
         .id(name)
+        .onChange(of: official.isEmpty) { _ in index = 0 }
+    }
+    /// Top 10 ufficiale, con la sua fonte.
+    @ViewBuilder private func chart(_ id: String) -> some View {
+        if let x = s.show(id), !x.titles.isEmpty {
+            RealLine(s: s, x: x)
+            Text("Fonte: \(x.src)").font(av(12.5, .regular)).foregroundStyle(Look.mute).fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 16).padding(.top, 7).frame(maxWidth: .infinity, alignment: .leading)
+        }
     }
     private func pick() {
         s.choose("Vai a", Hub.names(s.data), selected: name, tint: Look.blue, background: Look.sheet) { n in index = 0; name = n }
     }
 
     @ViewBuilder private func series(_ l: [PTitle]) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(s.data.ranked ? "Top 10" : "In evidenza").font(av(16, .demi)).padding(.horizontal, 16).accessibilityAddTraits(.isHeader)
-            PLine(spacing: Look.gap, inset: 0) {
-                ForEach(Array(Hub.best(l, 10).enumerated()), id: \.element.id) { i, t in
-                    Sleeve(s: s, t: t, number: i + 1).padding(.top, 14).padding(.leading, i == 0 ? 22 : 5)
-                }
-            }
-            .padding(.top, -8)
-        }
-        .padding(.top, 24).frame(maxWidth: .infinity, alignment: .leading)
+        chart("topserie")
+        Line(title: s.data.ranked ? "I più votati nelle tue liste" : "In evidenza") { ForEach(Hub.best(l, 10)) { t in Sleeve(s: s, t: t) } }
         ForEach(s.data.genres) { g in
             let x = g.titles.filter { $0.isSeries }
             if !x.isEmpty { Line(title: g.name) { ForEach(x.prefix(20)) { t in Sleeve(s: s, t: t) } } }
@@ -757,13 +819,17 @@ private struct HubPage: View {
         }
         .padding(.top, 24).frame(maxWidth: .infinity, alignment: .leading)
     }
-    private func all(_ l: [PTitle]) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(name == Hub.fresh ? "Aggiunte di recente" : (s.data.movies.isEmpty ? "Tutte le serie" : "Tutti i titoli")).font(av(16, .demi))
-                .padding(.horizontal, 16).accessibilityAddTraits(.isHeader)
-            SleeveGrid(s: s, titles: l, ribbon: name != Hub.fresh)
+    @ViewBuilder private func all(_ l: [PTitle]) -> some View {
+        if name == Hub.fresh { PRealRows(s: s, titleFont: av(16, .demi)) { x in RealLine(s: s, x: x) } }
+        if name == Hub.movies { chart("topfilm") }
+        if !l.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(name == Hub.fresh ? "Ultimi arrivi nelle tue liste" : (s.data.movies.isEmpty ? "Tutte le serie" : "Tutti i titoli")).font(av(16, .demi))
+                    .padding(.horizontal, 16).accessibilityAddTraits(.isHeader)
+                SleeveGrid(s: s, titles: l, ribbon: true)
+            }
+            .padding(.top, 24).frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(.top, 24)
     }
 }
 
@@ -812,11 +878,11 @@ private struct FindTab: View {
             .frame(maxWidth: .infinity, alignment: .leading).accessibilityAddTraits(.isHeader)
     }
     @ViewBuilder private var popular: some View {
-        head(s.data.movies.isEmpty ? "Serie popolari" : "Titoli popolari")
+        head(s.data.ranked ? "I più votati nelle tue liste" : "Dalle tue liste")
         SleeveGrid(s: s, titles: Hub.best(s.data.titles, 9))
     }
     @ViewBuilder private var results: some View {
-        let l = s.data.search(key)
+        let l = s.find(key)
         if l.isEmpty { PEmpty(title: "Nessun risultato", text: "Prova con una parola sola: un titolo, un genere o il nome di un attore.") } else {
             head("Risultati")
             SleeveGrid(s: s, titles: l)

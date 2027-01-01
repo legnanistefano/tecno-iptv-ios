@@ -203,28 +203,30 @@ struct HomeView: View {
     // MARK: piattaforme
 
     @ViewBuilder private var platformsRow: some View {
-        section("Le tue piattaforme") {
-            if store.platforms.isEmpty {
+        // Ci sono sempre tutte: novità, classifiche e partite ufficiali non dipendono dalle liste.
+        section("Piattaforme") {
+            if !store.hasTitles {
                 if store.loading {
-                    ProgressView().tint(.white).frame(maxWidth: .infinity).padding(.vertical, 36)
-                } else {
-                    VStack(spacing: 12) {
-                        Text(store.errorMessage ?? "Nella tua lista non ci sono cartelle di piattaforme.")
-                            .font(.system(size: 15)).foregroundStyle(Color(hex: 0xa6b0c2)).multilineTextAlignment(.center)
+                    HStack(spacing: 10) { ProgressView().tint(.white); Text("Leggo le tue liste…").font(.system(size: 14)).foregroundStyle(Color(hex: 0xa6b0c2)) }.padding(.horizontal, 16)
+                } else if let e = store.errorMessage {
+                    HStack(spacing: 12) {
+                        Text(e).font(.system(size: 14)).foregroundStyle(Color(hex: 0xa6b0c2))
+                        Spacer(minLength: 0)
                         Button("Riprova") { Task { await store.load(app: app, force: true) } }.buttonStyle(.bordered).tint(.white)
                     }
-                    .frame(maxWidth: .infinity).padding(.horizontal, 32).padding(.vertical, 16)
+                    .padding(.horizontal, 16)
                 }
-            } else if layout == "strip" {
+            }
+            if layout == "strip" {
                 PLine {
-                    ForEach(store.platforms) { p in
-                        PlatformButton(id: p.id) {
+                    ForEach(PlatformID.allCases) { p in
+                        PlatformButton(id: p) {
                             HStack(spacing: 12) {
-                                PMark(id: p.id, size: 52)
-                                Text(p.id.name).font(.system(size: 16, weight: .semibold)).lineLimit(2).multilineTextAlignment(.leading)
-                                Spacer(minLength: 0)
+                                PMark(id: p, size: 52)
+                                Text(p.name).font(.system(size: 16, weight: .semibold)).lineLimit(2).minimumScaleFactor(0.8).multilineTextAlignment(.leading)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
                             }
-                            .padding(.horizontal, 12).padding(.vertical, 10).frame(width: 178)
+                            .padding(.horizontal, 12).padding(.vertical, 10).frame(width: 190)
                             .background(Color(hex: 0x131b2a), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
                             .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(.white.opacity(0.1), lineWidth: 1))
                         }
@@ -232,7 +234,7 @@ struct HomeView: View {
                 }
             } else {
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: 5), spacing: 16) {
-                    ForEach(store.platforms) { p in PlatformButton(id: p.id) { PlatformGridLabel(id: p.id) } }
+                    ForEach(PlatformID.allCases) { p in PlatformButton(id: p) { PlatformGridLabel(id: p) } }
                 }
                 .padding(.horizontal, 12)
             }
@@ -325,7 +327,7 @@ struct HomeView: View {
     @ViewBuilder private var recentRow: some View {
         let l = recents
         if !l.isEmpty {
-            section("Aggiunti di recente") { PLine { ForEach(l, id: \.t.id) { x in poster(x.t, mark: x.p) } } }
+            section("Ultimi arrivi nelle tue liste") { PLine { ForEach(l, id: \.t.id) { x in poster(x.t, mark: x.p) } } }
         }
     }
     @ViewBuilder private var listRow: some View {

@@ -39,6 +39,17 @@ final class PlatformSession: ObservableObject {
     let app: AppState
     let store = PlatformStore.shared
     let downloads = DownloadManager.shared
+    /// Aspetto: quello della piattaforma se nelle liste ci sono i suoi titoli, altrimenti la pagina comune.
+    @Published private(set) var look: PlatformApp.Type
+
+    /// Novità, classifiche, uscite e partite ufficiali, già pronte da disegnare.
+    @Published private(set) var real: RealPage?
+    @Published private(set) var shows: [RealShow] = []
+    /// Titoli ufficiali che l'utente ha nelle sue liste: chiave -> il suo titolo.
+    private(set) var mine: [String: PTitle] = [:]
+    private var items: [String: RealItem] = [:]
+    private var matching: Task<Void, Never>?
+    private var clock: Task<Void, Never>?
 
     /// Scheda scelta nella barra in basso.
     @Published private(set) var tab: String
@@ -60,13 +71,17 @@ final class PlatformSession: ObservableObject {
     private var toastTask: Task<Void, Never>?
     private var openTask: Task<Void, Never>?
 
-    init(id: PlatformID, app: AppState, firstTab: String = "home") {
+    init(id: PlatformID, app: AppState, firstTab: String = "") {
         self.id = id
         self.app = app
-        tab = firstTab
-        visited = [firstTab]
         let empty = PlatformData(id: id, titles: [], genres: [], top10: [], channels: [])
-        data = (PlatformStore.shared.data(id) ?? empty).without(PlatformStore.shared.hiddenIDs(on: id))
+        let all = PlatformStore.shared.data(id) ?? empty
+        let dress: PlatformApp.Type = all.titles.isEmpty ? NewsApp.self : id.app
+        look = dress
+        data = all.without(PlatformStore.shared.hiddenIDs(on: id))
+        let first = firstTab.isEmpty ? (dress.tabs.first?.id ?? "home") : firstTab
+        tab = first
+        visited = [first]
         if let r = PlatformStore.shared.takeOpenRoute() { path = [r] }
         PlatformStore.shared.session = self
 
@@ -78,7 +93,9 @@ final class PlatformSession: ObservableObject {
         // I download pubblicano l'avanzamento molte volte al secondo: ne basta uno.
         downloads.objectWillChange.throttle(for: .seconds(1), scheduler: RunLoop.main, latest: true)
             .sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &bag)
+        startReal(&bag)
     }
+    deinit { clock?.cancel(); matching?.cancel() }
 
     private var hiddenCount = 0
     private var version = -1
@@ -86,8 +103,16 @@ final class PlatformSession: ObservableObject {
         let ids = store.hiddenIDs(on: id)
         if let d = store.data(id), ids.count != hiddenCount || version != store.version {
             hiddenCount = ids.count
+            let fresh = version != store.version
             version = store.version
             data = d.without(ids)
+            // Piattaforma aperta prima che le liste fossero lette: appena ci sono i titoli prende il suo aspetto, se nessuno ha ancora toccato niente.
+            if look == NewsApp.self, let n = id.native, !d.titles.isEmpty, path.isEmpty, sheet == nil, playing == nil, visited.count < 2 {
+                let first = n.tabs.first?.id ?? "home"
+                look = n; visited = [first]; tab = first
+            }
+            if fresh { match() }
+            if let real { shows = RealShow.make(real, self) }
         } else {
             objectWillChange.send()
         }
@@ -104,8 +129,16 @@ final class PlatformSession: ObservableObject {
         visited.insert(t)
         tab = t
     }
-    func push(_ r: PRoute) { path.append(r) }
+    func push(_ r: PRoute) {
+        if case .title(let t) = r, t.real != nil { show(t); return }
+        path.append(r)
+    }
     func show(_ t: PTitle) {
+        if let r = t.real {
+            // Già uscito e nelle liste: la sua scheda, da cui si guarda. Altrimenti la scheda ufficiale.
+            if let own = mine[r.key], !r.future { show(own) } else { openReal(t) }
+            return
+        }
         if sheet != nil { closeSheet { self.push(.title(t)) } } else { push(.title(t)) }
     }
     /// Freccia in alto a sinistra: pagina prima, oppure di nuovo Tecno.
@@ -162,19 +195,24 @@ final class PlatformSession: ObservableObject {
 
     // MARK: La mia lista, voti, nascondi
 
-    func inList(_ t: PTitle) -> Bool { store.inList(t, app: app) }
+    func inList(_ t: PTitle) -> Bool { own(t).map { store.inList($0, app: app) } ?? false }
     func toggleList(_ t: PTitle, name: String = "La mia lista") {
+        guard let t = own(t) else { say("In \(name) vanno solo i titoli delle tue liste"); return }
         say(store.toggleList(t, app: app) ? "Aggiunto a \(name)" : "Tolto da \(name)")
     }
     var myList: [PTitle] { store.list(app: app, platform: id) }
-    func like(_ t: PTitle) -> Int { store.like(t) }
-    func setLike(_ t: PTitle, _ v: Int) { store.setLike(t, v) }
-    func hide(_ t: PTitle) { store.hide(t, on: id); say("Nascosto fino alla prossima apertura") }
+    func like(_ t: PTitle) -> Int { store.like(own(t) ?? t) }
+    func setLike(_ t: PTitle, _ v: Int) { store.setLike(own(t) ?? t, v) }
+    func hide(_ t: PTitle) {
+        store.hide(t, on: id)
+        if let o = own(t), o != t { store.hide(o, on: id) }
+        say("Nascosto fino alla prossima apertura")
+    }
 
     // MARK: Continua a guardare
 
     var resumes: [PResume] { store.resumes(app: app, platform: id) }
-    func resume(of t: PTitle) -> PResume? { store.resume(of: t, app: app) }
+    func resume(of t: PTitle) -> PResume? { own(t).flatMap { store.resume(of: $0, app: app) } }
     func removeResume(_ r: PResume) { store.removeResume(r, app: app); say("Tolto da Continua a guardare") }
     /// 0...1 di una puntata (1 = vista).
     func progress(_ e: PEpisode) -> Double {
@@ -192,6 +230,7 @@ final class PlatformSession: ObservableObject {
 
     /// Film: parte. Serie: la puntata da riprendere, altrimenti la prima.
     func play(_ t: PTitle, fromStart: Bool = false) {
+        guard let t = own(t) else { openReal(t); return }
         start(t, episode: nil, fromStart: fromStart)
     }
     func play(_ e: PEpisode, of t: PTitle, fromStart: Bool = false) {
@@ -226,6 +265,45 @@ final class PlatformSession: ObservableObject {
         starting = true
         closeSheet { self.lastPlay = p; self.playing = p; self.starting = false }
     }
+    // MARK: titoli ufficiali (il resto è in RealTitles.swift)
+
+    func take(_ p: RealPage) {
+        let fresh = Dictionary(p.righe.flatMap { $0.items }.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        // Tutto quello che guarda `PFinder`: l'anno, per esempio, può arrivare dopo.
+        func clue(_ l: [String: RealItem]) -> [String: [String]] { l.mapValues { ($0.names ?? []) + [$0.y ?? "", $0.k ?? ""] } }
+        let names = clue(fresh) != clue(items)
+        items = fresh
+        real = p
+        shows = RealShow.make(p, self)
+        if names { match() }
+        if p.sport, clock == nil {
+            // Le partite cominciano e finiscono mentre si guarda la pagina.
+            let me = id.rawValue
+            clock = Task { @MainActor [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 60_000_000_000)
+                    if Task.isCancelled || self == nil { return }
+                    if self?.playing == nil { RealNews.shared.show(me) }
+                }
+            }
+        }
+    }
+    /// Cerca i titoli ufficiali nelle liste dell'utente, lontano dallo schermo.
+    private func match() {
+        matching?.cancel()
+        let list = items.values.filter { $0.ev == nil }, here = Set(data.titles.flatMap { t in t.rawIDs.map { "\(t.kind.rawValue):\($0)" } })
+        guard !list.isEmpty else { return }
+        matching = Task { @MainActor [weak self] in
+            guard let f = await PlatformStore.shared.allTitles(), !Task.isCancelled else { return }
+            let got = await Task.detached(priority: .utility) { list.reduce(into: [String: PTitle]()) { o, x in o[x.id] = f.find(x, here: here) } }.value
+            guard let self, !Task.isCancelled else { return }
+            // Quello della piattaforma ha anche le altre copie e le stagioni sparse.
+            self.mine = got.mapValues { self.store.title($0.id) ?? $0 }
+            self.store.adopt(Array(self.mine.values), on: self.id)
+            if let p = self.real { self.shows = RealShow.make(p, self) }
+        }
+    }
+
     /// Lettore chiuso: aggiorna «Continua a guardare».
     func playerClosed() {
         if let p = lastPlay { store.playerClosed(p, app: app) }
@@ -246,7 +324,8 @@ final class PlatformSession: ObservableObject {
 
     /// Film: scarica, mette in pausa, riprende o (se pronto) chiede di eliminare.
     func toggleDownload(_ t: PTitle) {
-        guard !t.isSeries else { return }
+        guard let t = own(t) else { say("Si scaricano solo i titoli delle tue liste"); return }
+        guard !t.isSeries else { toggleMenuSeason(t); return }
         if let d = download(t.id) { return change(d, name: t.name) }
         let m = store.model(for: t)
         Task { @MainActor in
@@ -348,7 +427,7 @@ final class PlatformSession: ObservableObject {
         var out: [PDownloadGroup] = [], pos: [String: Int] = [:]
         for d in downloads.items.sorted(by: { $0.addedAt > $1.addedAt }) {
             let ref = store.ref(d.id)
-            guard let t = store.title(ref.map { "series:\($0.seriesID)" } ?? d.id), data.titles.contains(t) else { continue }
+            guard let t = store.find(ref.map { "series:\($0.seriesID)" } ?? d.id), store.belongs(t.id, to: id) else { continue }
             let key = "\(t.id)|\(ref?.season ?? 0)"
             if let i = pos[key] { out[i].items.append(PDownload(item: d, ref: ref)) } else {
                 pos[key] = out.count

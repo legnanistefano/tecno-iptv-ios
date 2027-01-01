@@ -38,7 +38,9 @@ extension PlatformApp {
 }
 
 extension PlatformID {
-    @MainActor var app: PlatformApp.Type {
+    /// Le altre hanno la pagina comune (NewsApp).
+    @MainActor var app: PlatformApp.Type { native ?? NewsApp.self }
+    @MainActor var native: PlatformApp.Type? {
         switch self {
         case .netflix: return NetflixApp.self
         case .prime: return PrimeApp.self
@@ -50,6 +52,7 @@ extension PlatformID {
         case .mediaset: return MediasetApp.self
         case .rai: return RaiApp.self
         case .tim: return TimApp.self
+        default: return nil
         }
     }
 }
@@ -65,7 +68,7 @@ struct PlatformHost: View {
         var session: PlatformSession?
         func get(_ id: PlatformID, _ app: AppState) -> PlatformSession {
             if let session, session.id == id { return session }
-            let n = PlatformSession(id: id, app: app, firstTab: id.app.tabs.first?.id ?? "home")
+            let n = PlatformSession(id: id, app: app, firstTab: "")
             session = n
             return n
         }
@@ -77,7 +80,7 @@ struct PlatformHost: View {
 private struct PlatformStage: View {
     @ObservedObject var s: PlatformSession
     @ObservedObject var mini: MiniPlayerCenter
-    private var look: PlatformApp.Type { s.id.app }
+    private var look: PlatformApp.Type { s.look }
     private var miniSpace: CGFloat { mini.isActive ? 104 : 0 }
     /// Niente pagine, fogli o lettore sopra le schede.
     private var tabsVisible: Bool { s.path.isEmpty && s.sheet == nil && s.playing == nil }
@@ -131,7 +134,7 @@ private struct PlatformStage: View {
             Button(a.button, role: a.destructive ? .destructive : nil) { a.action() }
         } message: { a in Text(a.message) }
         .fullScreenCover(item: $s.playing, onDismiss: { s.playerClosed() }) { p in
-            PPlayerCover(play: p, skin: s.id).environmentObject(s.app)
+            PPlayerCover(play: p, skin: s.look == NewsApp.self ? nil : s.id).environmentObject(s.app)
         }
         // Video ridotto partendo da un foglio (Download): il foglio coprirebbe il mini-lettore.
         .onChange(of: mini.isActive) { on in if on { s.sheet = nil } }
@@ -167,7 +170,7 @@ struct PPlayerCover: View {
         PlayerView(url: play.url, title: play.name, live: play.live, resumeKey: play.resumeKey,
                    channels: play.channels, channelIndex: play.channelIndex,
                    episodes: play.episodes, episodeIndex: play.episodeIndex)
-            .environment(\.playerSkin, skin.map { PlayerSkin(platform: $0, title: play.title, heading: play.heading) })
+            .environment(\.playerSkin, skin.flatMap { $0.native == nil ? nil : $0 }.map { PlayerSkin(platform: $0, title: play.title, heading: play.heading) })
     }
 }
 

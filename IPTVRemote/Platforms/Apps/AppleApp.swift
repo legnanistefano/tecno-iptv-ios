@@ -60,6 +60,9 @@ enum AppleApp: PlatformApp {
         case .page("top"): return AnyView(GridPage(s: s, name: topName(s.data), kind: .top))
         case .page("mine"): return AnyView(GridPage(s: s, name: "La mia lista", kind: .mine))
         case .page("dl"): return AnyView(DownloadsPage(s: s))
+        case .page(let p) where p.hasPrefix("real|"):       // "real|<sezione ufficiale>"
+            let id = String(p.dropFirst(5))
+            return AnyView(GridPage(s: s, name: s.show(id)?.title ?? s.id.name, kind: .real(id)))
         case .page(let p): return AnyView(DownloadGroupPage(s: s, id: String(p.dropFirst(3))))      // "dl|<gruppo>"
         }
     }
@@ -68,13 +71,21 @@ enum AppleApp: PlatformApp {
 
 // MARK: - testi
 
-private func topName(_ d: PlatformData) -> String { !d.ranked ? "In evidenza" : d.movies.isEmpty ? "Top 10 serie TV per voto" : "Top 10 per voto" }
+/// I voti li dà il fornitore: non è una classifica, quindi niente numeri.
+private func topName(_ d: PlatformData) -> String { d.ranked ? "I più votati nelle tue liste" : "In evidenza nelle tue liste" }
+private let recentName = "Ultimi arrivi nelle tue liste"
 private func allName(_ d: PlatformData) -> String { d.movies.isEmpty ? "Tutte le serie" : "Tutti i titoli" }
+/// "Serie TV" o "Film"; vuoto se la fonte non lo dice.
+private func kindName(_ t: PTitle) -> String { t.isSeries && !t.kindLabel.isEmpty ? "Serie TV" : t.kindLabel }
 /// "Serie TV · Dramma · Avventura"
 private func kindLine(_ t: PTitle, _ genres: [String]? = nil) -> String {
-    var parts: [String] = [t.isSeries ? "Serie TV" : "Film"]
+    var parts: [String?] = [kindName(t)]
     parts.append(contentsOf: (genres ?? t.genres).prefix(2))
-    return parts.joined(separator: " · ")
+    return PFmt.join(parts, " · ")
+}
+/// Scritte di un titolo ufficiale nell'immagine grande: "Arrivato il…" o "Numero 1 in Italia", poi la trama.
+private func realNote(_ t: PTitle) -> (tag: String?, text: String?) {
+    (tag: PText.clean(t.real?.says).map { PFmt.capital($0) }, text: firstSentence(t.plot))
 }
 /// "S1, E7 · 12 min"
 private func leftLabel(_ r: PResume) -> String {
@@ -282,11 +293,15 @@ private struct Sleeve: View {
     let t: PTitle
     var number: Int?
     var width: CGFloat? = 104
+    /// La riga ufficiale ("Stagione 2") sta già in fondo alla locandina: lì niente genere né sfumatura.
+    private var noted: Bool { !(t.note ?? "").isEmpty }
+    /// Il segno «si può guardare» di `PArt` sta nello stesso angolo del marchio.
+    private var marked: Bool { t.real?.mine == true }
     var body: some View {
         Button { s.show(t) } label: {
             PArt(title: t)
                 .overlay {
-                    if number != nil {
+                    if number != nil, !noted {
                         LinearGradient(colors: [.clear, .black.opacity(0.8)], startPoint: UnitPoint(x: 0.5, y: 0.35), endPoint: .bottom)
                     }
                 }
@@ -297,18 +312,18 @@ private struct Sleeve: View {
                     }
                 }
                 .overlay(alignment: .bottom) {
-                    if number != nil, let g = t.genres.first {
+                    if number != nil, !noted, let g = t.genres.first {
                         Text(g).font(.system(size: 11.5)).lineLimit(1).minimumScaleFactor(0.8).foregroundStyle(Color(hex: 0xd6d6db))
                             .shadow(color: .black, radius: 2).padding(.horizontal, 4).padding(.bottom, 8)
                     }
                 }
-                .overlay(alignment: .topTrailing) { if number == nil { PMark(id: .apple, size: 17, radius: 5).padding(7) } }
+                .overlay(alignment: .topTrailing) { if number == nil, !marked { PMark(id: .apple, size: 17, radius: 5).padding(7) } }
                 .aspectRatio(2 / 3, contentMode: .fit)
                 .frame(width: width)
                 .appleCard()
         }
         .buttonStyle(PPress())
-        .accessibilityLabel(PFmt.join([number.map { "Numero \($0)" }, t.name], ", "))
+        .accessibilityLabel(PFmt.join([number.map { "Numero \($0)" }, t.name, t.note, marked ? "nelle tue liste" : nil], ", "))
         .pMenu(t, s)
     }
 }
@@ -321,7 +336,7 @@ private struct PosterGrid: View {
     var body: some View {
         LazyVGrid(columns: [GridItem(.adaptive(minimum: 100), spacing: 12)], spacing: 12) {
             ForEach(Array(titles.enumerated()), id: \.element.id) { i, t in
-                Sleeve(s: s, t: t, number: numbered ? i + 1 : nil, width: nil)
+                Sleeve(s: s, t: t, number: numbered ? t.rank ?? i + 1 : nil, width: nil)
             }
         }
         .padding(.horizontal, 20).padding(.top, 4)
@@ -497,20 +512,21 @@ private struct Hero: View {
     }
 
     var body: some View {
-        let go = running
-        PCarousel(items: titles, height: Self.height(size), page: $page) { t in slide(t) }
-            .overlay(alignment: .bottom) { TimerDots(count: titles.count, page: page, running: go).padding(.bottom, 21) }
+        // I titoli ufficiali arrivano a pagina aperta: l'elenco può accorciarsi.
+        let go = running, now = min(page, max(titles.count - 1, 0))
+        PCarousel(items: titles, height: Self.height(size), page: Binding(get: { min(page, max(titles.count - 1, 0)) }, set: { page = $0 })) { t in slide(t) }
+            .overlay(alignment: .bottom) { TimerDots(count: titles.count, page: now, running: go).padding(.bottom, 21) }
             // Il puntino pieno porta all'immagine dopo.
-            .task(id: "\(page)|\(go)") {
+            .task(id: "\(now)|\(go)|\(titles.count)") {
                 guard go else { return }
                 try? await Task.sleep(nanoseconds: 9_000_000_000)
-                if !Task.isCancelled, !titles.isEmpty { withAnimation { page = (page + 1) % titles.count } }
+                if !Task.isCancelled, !titles.isEmpty { withAnimation { page = (now + 1) % titles.count } }
             }
             .onChange(of: titles.count) { n in if page >= n { page = 0 } }
     }
 
     private func slide(_ t: PTitle) -> some View {
-        let n = note(t, titles.firstIndex(of: t) ?? 0)
+        let n = note(t, titles.firstIndex(of: t) ?? 0), kind = kindLine(t)
         return ZStack(alignment: .bottom) {
             Button { s.show(t) } label: { TallArt(t: t) }.buttonStyle(.plain).accessibilityLabel("Apri \(t.name)")
             VStack(spacing: 0) {
@@ -519,7 +535,7 @@ private struct Hero: View {
                     BigName(text: t.name)
                     HStack(spacing: 7) {
                         PMark(id: .apple, size: 21, radius: 10.5)
-                        Text(kindLine(t)).font(.system(size: 15)).lineLimit(1).minimumScaleFactor(0.8)
+                        if !kind.isEmpty { Text(kind).font(.system(size: 15)).lineLimit(1).minimumScaleFactor(0.8) }
                     }
                     .padding(.top, 12)
                     if let text = n.text {
@@ -535,6 +551,7 @@ private struct Hero: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         // Le pagine del carosello non devono restringersi sotto l'orologio.
         .ignoresSafeArea()
+        .task(id: t.id) { if let r = t.real, !r.ready { RealNews.shared.fill(r.platform, r.key) } }
     }
 
     private func buttons(_ t: PTitle) -> some View {
@@ -543,9 +560,9 @@ private struct Hero: View {
             if info {
                 Pill(icon: "info", text: "Altre info") { s.show(t) }
             } else {
-                Pill(icon: "play", text: r == nil ? "Riproduci" : PFmt.join(["Riprendi", r?.ref.map { "S\($0.season), E\($0.number)" }], " ")) { s.play(t) }
+                Pill(icon: "play", text: s.playLabel(t, r == nil ? "Riproduci" : PFmt.join(["Riprendi", r?.ref.map { "S\($0.season), E\($0.number)" }], " "))) { s.play(t) }
             }
-            ListButton(s: s, t: t)
+            if !s.outside(t) { ListButton(s: s, t: t) }
         }
     }
 }
@@ -646,19 +663,32 @@ private struct PosterLine: View {
     var body: some View {
         if !titles.isEmpty {
             Line(title: title, note: note, action: { s.push(route ?? .grid(title, titles)) }) {
-                ForEach(Array(titles.prefix(20).enumerated()), id: \.element.id) { i, t in Sleeve(s: s, t: t, number: numbered ? i + 1 : nil) }
+                ForEach(Array(titles.prefix(20).enumerated()), id: \.element.id) { i, t in Sleeve(s: s, t: t, number: numbered ? t.rank ?? i + 1 : nil) }
             }
         }
+    }
+}
+
+/// Fila di una sezione ufficiale: numerata se è una classifica.
+private struct RealLine: View {
+    let s: PlatformSession
+    let x: RealShow
+    var source = false
+    var body: some View {
+        PosterLine(s: s, title: x.title, titles: x.titles, note: source && !x.src.isEmpty ? "Fonte: \(x.src)" : nil, numbered: x.ranked, route: .page("real|" + x.id))
     }
 }
 
 private struct HomeTab: View {
     @ObservedObject var s: PlatformSession
     var body: some View {
+        let real = s.hero
         Sized { size in
             Stage(s: s, tab: "home", hard: Hero.limit(size)) { EmptyView() } content: {
                 ZStack(alignment: .top) {
-                    Hero(s: s, tab: "home", titles: fresh, size: size) { t, _ in (tag: "Novità", text: firstSentence(t.plot)) }
+                    Hero(s: s, tab: "home", titles: real.isEmpty ? fresh : real, size: size) { t, _ in
+                        t.real == nil ? (tag: recentName, text: firstSentence(t.plot)) : realNote(t)
+                    }
                     BigHead(s: s, title: "Home")
                 }
                 rows(size)
@@ -672,35 +702,48 @@ private struct HomeTab: View {
     @ViewBuilder private func rows(_ size: CGSize) -> some View {
         let all = faces(s.data.genres)
         ResumeLine(s: s, title: "Continua a guardare", size: size)
-        PosterLine(s: s, title: topName(s.data), titles: s.data.top10, numbered: true, route: .page("top"))
+        PRealRows(s: s, inset: 20, titleFont: .system(size: 20, weight: .semibold)) { x in RealLine(s: s, x: x) }
+        PosterLine(s: s, title: recentName, titles: s.data.recent)
+        PosterLine(s: s, title: topName(s.data), titles: s.data.top10, route: .page("top"))
         if !all.isEmpty {
             Line(title: "Esplora i generi") {
                 ForEach(all) { f in TallTile(s: s, face: f, width: min(size.width * 0.39, 166)) }
             }
         }
-        PosterLine(s: s, title: "Novità su Apple TV", titles: s.data.recent)
-        PosterLine(s: s, title: s.data.movies.isEmpty ? "Altre serie su Apple TV" : "Altri titoli su Apple TV", titles: Array(s.data.titles.dropFirst(20)),
+        PosterLine(s: s, title: s.data.movies.isEmpty ? "Altre serie nelle tue liste" : "Altri titoli nelle tue liste", titles: Array(s.data.titles.dropFirst(20)),
                    route: .grid(allName(s.data), s.data.titles))
+        PRealRows(s: s, part: .rest, inset: 20, titleFont: .system(size: 20, weight: .semibold)) { x in RealLine(s: s, x: x) }
     }
 }
 
 private struct TVTab: View {
     @ObservedObject var s: PlatformSession
     var body: some View {
+        let real = heads
         Sized { size in
             Stage(s: s, tab: "tv", hard: Hero.limit(size)) { EmptyView() } content: {
                 ZStack(alignment: .top) {
-                    Hero(s: s, tab: "tv", titles: Array(s.data.top10.prefix(8)), size: size) { _, i in (tag: nil, text: s.data.ranked ? "N. \(i + 1) per voto su Apple TV" : "In evidenza su Apple TV") }
+                    Hero(s: s, tab: "tv", titles: real.isEmpty ? Array(s.data.top10.prefix(8)) : real, size: size) { t, _ in
+                        t.real == nil ? (tag: nil, text: topName(s.data)) : realNote(t)
+                    }
                     BigHead(s: s, title: "Apple TV")
                 }
                 rows(size)
             }
         }
     }
+    private var charts: [RealShow] { ["topfilm", "topserie"].compactMap { s.show($0) }.filter { !$0.titles.isEmpty } }
+    /// I primi delle classifiche ufficiali; senza classifiche, gli stessi titoli della Home.
+    private var heads: [PTitle] {
+        var seen = Set<String>()
+        let l = charts.flatMap { $0.titles.prefix(4) }.filter { seen.insert($0.id).inserted }
+        return l.isEmpty ? s.hero : l
+    }
     @ViewBuilder private func rows(_ size: CGSize) -> some View {
         ResumeLine(s: s, title: "Continua a guardare su Apple TV", size: size)
-        PosterLine(s: s, title: "Da non perdere", titles: s.data.titles.filter { $0.rating >= 8 })
-        PosterLine(s: s, title: topName(s.data), titles: s.data.top10, numbered: true, route: .page("top"))
+        ForEach(charts) { x in RealLine(s: s, x: x, source: true) }
+        PosterLine(s: s, title: "Da non perdere", titles: s.data.titles.filter { $0.rating >= 8 }, note: "Voto 8 o più nelle tue liste")
+        PosterLine(s: s, title: topName(s.data), titles: s.data.top10, route: .page("top"))
         PosterLine(s: s, title: "Per te", titles: you, note: "Più guardi, più questi consigli ti somigliano.")
         tiles
         PosterLine(s: s, title: "Fantascienza con i piedi per terra", titles: s.data.titles(inAny: ["Fantascienza e fantasy", "Fantascienza"]))
@@ -725,7 +768,7 @@ private struct TVTab: View {
     }
 }
 
-/// Prende il posto dello Store e ne tiene la forma: immagine grande, classifica, una fila per genere.
+/// Prende il posto dello Store e ne tiene la forma: immagine grande, i più votati, una fila per genere.
 private struct GenreTab: View {
     @ObservedObject var s: PlatformSession
     var body: some View {
@@ -739,7 +782,7 @@ private struct GenreTab: View {
                     }
                     BigHead(s: s, title: "Generi")
                 }
-                PosterLine(s: s, title: s.data.movies.isEmpty ? "Classifica: serie TV" : "Classifica", titles: s.data.top10, numbered: true, route: .page("top"))
+                PosterLine(s: s, title: topName(s.data), titles: s.data.top10, route: .page("top"))
                 ForEach(s.data.genres) { g in PosterLine(s: s, title: g.name, titles: g.titles, route: .genre(g.name)) }
             }
         }
@@ -759,18 +802,19 @@ private struct GenreTab: View {
 // MARK: - pagine interne
 
 private struct GridPage: View {
-    enum Kind { case fixed([PTitle]), top, mine }
+    enum Kind { case fixed([PTitle]), real(String), top, mine }
     @ObservedObject var s: PlatformSession
     let name: String
     let kind: Kind
     private var titles: [PTitle] {
         switch kind {
         case .fixed(let l): return l
+        case .real(let id): return s.show(id)?.titles ?? []
         case .top: return s.data.top10
         case .mine: return s.myList
         }
     }
-    private var numbered: Bool { if case .top = kind { return true } else { return false } }
+    private var numbered: Bool { if case .real(let id) = kind { return s.show(id)?.ranked == true } else { return false } }
     private var mine: Bool { if case .mine = kind { return true } else { return false } }
     var body: some View {
         let l = titles
@@ -830,8 +874,10 @@ private struct LibraryTab: View {
 /// Miniatura verticale delle righe.
 private struct Thumb: View {
     let t: PTitle
+    /// A questa misura la riga sull'immagine non si leggerebbe.
+    private var plain: PTitle { var x = t; x.note = nil; return x }
     var body: some View {
-        PArt(title: t, size: "w185").frame(width: 43, height: 64.5).clipShape(RoundedRectangle(cornerRadius: 6))
+        PArt(title: plain, size: "w185").frame(width: 43, height: 64.5).clipShape(RoundedRectangle(cornerRadius: 6))
     }
 }
 /// Immagine di una puntata, 16:9.
@@ -1094,7 +1140,7 @@ private struct TitlePage: View {
     private func head(_ size: CGSize) -> some View {
         let r = s.resume(of: t)
         return VStack(spacing: 0) {
-            if t.isNew { Tag(text: "Novità").padding(.bottom, 9) }
+            if t.isNew { Tag(text: "Nuovo nelle tue liste").padding(.bottom, 9) }
             BigName(text: t.name)
             HStack(spacing: 7) {
                 Text(kindLine(t, m.genres)).font(.system(size: 15)).lineLimit(1).minimumScaleFactor(0.8)
@@ -1346,7 +1392,7 @@ private struct FindTab: View {
 
     private var recentTitles: [PTitle] {
         let own = Set(s.data.titles.map { $0.id })
-        return recent.split(separator: "\n").map(String.init).filter { own.contains($0) }.compactMap { s.store.title($0) }
+        return recent.split(separator: "\n").map(String.init).filter { own.contains($0) }.compactMap { s.store.find($0) }
     }
     private func remember(_ t: PTitle) {
         let old = recent.split(separator: "\n").map(String.init).filter { $0 != t.id }
@@ -1370,7 +1416,7 @@ private struct FindTab: View {
         let k = key
         let found = s.data.search(k)
         // Prima i nomi che cominciano con quello che si è scritto.
-        let l = found.filter { PText.key($0.name).hasPrefix(k) } + found.filter { !PText.key($0.name).hasPrefix(k) }
+        let l = found.filter { PText.key($0.name).hasPrefix(k) } + found.filter { !PText.key($0.name).hasPrefix(k) } + official(k)
         let genres = s.data.genres.filter { PText.key($0.name).contains(k) }.prefix(1)
         if l.isEmpty, genres.isEmpty {
             PEmpty(title: "Nessun risultato per «\(q.trimmingCharacters(in: .whitespaces))»", text: "Controlla come è scritto, oppure prova con una parola sola.")
@@ -1380,6 +1426,10 @@ private struct FindTab: View {
         }
         ForEach(genres) { g in suggestion("genere: \(g.name.lowercased())") { focus = false; s.push(.genre(g.name)) } }
         LazyVStack(spacing: 0) { ForEach(l) { t in row(t) } }
+    }
+    /// Titoli ufficiali che l'utente non ha nelle liste.
+    private func official(_ k: String) -> [PTitle] {
+        s.official(k, besides: Set(s.data.search(k).map { $0.id }))
     }
     private func suggestion(_ text: String, _ action: @escaping () -> Void) -> some View {
         Button(action: action) {
@@ -1399,20 +1449,21 @@ private struct FindTab: View {
         return Text(String(text[..<r.lowerBound])) + mid + Text(String(text[r.upperBound...]))
     }
     private func row(_ t: PTitle) -> some View {
-        HStack(spacing: 0) {
-            Button { focus = false; remember(t); s.show(t) } label: {
+        let out = s.outside(t)
+        return HStack(spacing: 0) {
+            Button { focus = false; if let own = s.own(t) { remember(own) }; s.show(t) } label: {
                 HStack(spacing: 13) {
                     Thumb(t: t)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(t.name).font(.system(size: 16, weight: .medium)).lineLimit(2).multilineTextAlignment(.leading)
-                        Text(PFmt.join([t.isSeries ? "Serie TV" : "Film", t.genres.first, t.year], " · ")).font(.system(size: 13)).foregroundStyle(Look.mute).lineLimit(1)
+                        Text(PFmt.join([kindName(t), t.genres.first, t.year, out ? "non nelle tue liste" : nil], " · ")).font(.system(size: 13)).foregroundStyle(Look.mute).lineLimit(1)
                     }
                     Spacer(minLength: 0)
                 }
                 .contentShape(Rectangle())
             }
             .buttonStyle(PPress(scale: 0.99))
-            Dots(s: s, t: t)
+            if !out { Dots(s: s, t: t) }
         }
         .padding(.leading, 20).padding(.trailing, 10).frame(minHeight: 82)
         .overlay(alignment: .bottom) { Look.hair.frame(height: 0.5).padding(.leading, 76).padding(.trailing, 20) }

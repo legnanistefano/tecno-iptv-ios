@@ -50,7 +50,7 @@ enum DisneyApp: PlatformApp {
         switch name {
         case "film": return AnyView(CatalogPage(s: s, name: "Film", source: .movies))
         case "serie": return AnyView(CatalogPage(s: s, name: "Serie", source: .series))
-        case "new": return AnyView(CatalogPage(s: s, name: "Novità", source: .recent, filter: Order.new))
+        case "new": return AnyView(NewPage(s: s))
         case "list": return AnyView(MyListPage(s: s))
         case "dl": return AnyView(DownloadPage(s: s))
         case "set": return AnyView(SettingsPage(s: s))
@@ -106,7 +106,7 @@ private struct Avatar: View {
 // MARK: - testi e ordini
 
 private enum Order {
-    static let top = "In primo piano", new = "Aggiunti di recente", az = "Dalla A alla Z"
+    static let top = "In primo piano", new = "Ultimi arrivi nelle tue liste", az = "Dalla A alla Z"
     static let all = [top, new, az]
 }
 /// Dal voto più alto; un 10 tondo viene quasi sempre da pochissimi voti e va in fondo.
@@ -182,12 +182,21 @@ private struct Cover: View {
     let t: PTitle
     /// true = prende la larghezza della colonna.
     var fill = false
+    /// Posto in una classifica ufficiale.
+    var number: Int?
     var body: some View {
         Button { s.show(t) } label: {
             PArt(title: t).aspectRatio(ratio, contentMode: .fit).frame(width: fill ? nil : width)
+                .overlay(alignment: .topLeading) {
+                    if let number {
+                        Text("\(number)").font(av(19, .bold)).foregroundStyle(.white).frame(minWidth: 32, minHeight: 32)
+                            .background(Look.deep.opacity(0.88), in: UnevenRoundedRectangle(bottomTrailingRadius: 5))
+                    }
+                }
                 .clipShape(RoundedRectangle(cornerRadius: 5))
         }
-        .buttonStyle(PPress()).accessibilityLabel(t.name).pMenu(t, s)
+        .buttonStyle(PPress())
+        .accessibilityLabel(PFmt.join([number.map { "Numero \($0)" }, t.name, t.note, t.real?.mine == true ? "nelle tue liste" : nil], ", ")).pMenu(t, s)
     }
     private var ratio: CGFloat { fill ? 186.0 / 262.0 : 2.0 / 3.0 }
     /// Tre locandine e un pezzo della quarta.
@@ -208,8 +217,14 @@ private struct CoverLine: View {
     let s: PlatformSession
     let title: String
     let titles: [PTitle]
+    /// Classifica ufficiale: con il numero sulla locandina.
+    var ranked = false
     var body: some View {
-        if !titles.isEmpty { Line(title: title) { ForEach(titles) { t in Cover(s: s, t: t) } } }
+        if !titles.isEmpty {
+            Line(title: title) {
+                ForEach(Array(titles.enumerated()), id: \.element.id) { i, t in Cover(s: s, t: t, number: ranked ? t.rank ?? i + 1 : nil) }
+            }
+        }
     }
 }
 private struct CoverGrid: View {
@@ -268,8 +283,7 @@ private struct Rows {
             if i < films.count { heroes.append(films[i]) }
             if i < shows.count { heroes.append(shows[i]) }
         }
-        let skip = Set(heroes.map { $0.id })
-        best = Array((order.isEmpty ? ranked(d.movies) : order).lazy.filter { !skip.contains($0.id) }.prefix(30))
+        best = Array((order.isEmpty ? ranked(d.movies) : order).prefix(36))
     }
 }
 
@@ -280,7 +294,7 @@ private struct HomeTab: View {
     @State private var near: [PTitle] = []
 
     var body: some View {
-        let res = s.resumes
+        let res = s.resumes, official = s.hero, heroes = official.isEmpty ? rows.heroes : official
         VStack(spacing: 0) {
             HStack(spacing: 0) {
                 BackButton(s: s)
@@ -291,20 +305,23 @@ private struct HomeTab: View {
             .padding(.leading, 6).padding(.trailing, 4).frame(height: 52).background(Look.bg.ignoresSafeArea(edges: .top))
             PScroll(top: s.scrollTop) {
                 chips
-                if !rows.heroes.isEmpty { HeroCarousel(s: s, titles: rows.heroes).id(rows.heroes.map { $0.id }) }
-                CoverLine(s: s, title: "Consigliati per te", titles: advised(res))
+                // Altri titoli = carosello nuovo, dal primo; se arriva solo una locandina si resta dove si è.
+                if !heroes.isEmpty { HeroCarousel(s: s, titles: heroes).id(heroes.map { PTitle.bare($0.id) }) }
+                PRealRows(s: s, titleFont: av(15.5, .semi)) { x in CoverLine(s: s, title: x.title, titles: x.titles, ranked: x.ranked) }
                 if !res.isEmpty { Line(title: "Continua a guardare") { ForEach(res) { r in ResumeCard(s: s, r: r) } } }
+                CoverLine(s: s, title: "Consigliati per te", titles: advised(res, heroes))
                 CoverLine(s: s, title: Order.new, titles: s.data.recent)
                 CoverLine(s: s, title: "La mia lista", titles: s.myList)
                 ForEach(s.data.genres.prefix(5)) { g in CoverLine(s: s, title: g.name, titles: Array(g.titles.prefix(20))) }
+                PRealRows(s: s, part: .rest, titleFont: av(15.5, .semi)) { x in CoverLine(s: s, title: x.title, titles: x.titles, ranked: x.ranked) }
             }
         }
         .task(id: "\(s.store.version)|\(s.data.titles.count)") { rows = Rows(s.data) }
         .task(id: seed(res)?.id) { near = seed(res).map { s.data.similar(to: $0, limit: 20) } ?? [] }
     }
     private func seed(_ res: [PResume]) -> PTitle? { res.first { !$0.title.genres.isEmpty }?.title }
-    private func advised(_ res: [PResume]) -> [PTitle] {
-        let skip = Set(rows.heroes.map { $0.id }).union(res.map { $0.id })
+    private func advised(_ res: [PResume], _ heroes: [PTitle]) -> [PTitle] {
+        let skip = Set(heroes.compactMap { s.own($0)?.id }).union(res.map { $0.id })
         let l = near.filter { !skip.contains($0.id) }
         return Array((l.count >= 4 ? l : rows.best.filter { !skip.contains($0.id) }).prefix(15))
     }
@@ -366,14 +383,16 @@ private struct HeroCard: View {
             }
             .clipShape(RoundedRectangle(cornerRadius: 4))
         }
-        .buttonStyle(.plain).accessibilityLabel(t.name).accessibilityHidden(!on).pMenu(t, s)
+        .buttonStyle(.plain).accessibilityLabel(PFmt.join([t.name, t.real?.says], ", ")).accessibilityHidden(!on).pMenu(t, s)
+        .task(id: t.id) { if let r = t.real, !r.ready { RealNews.shared.fill(r.platform, r.key) } }
     }
     /// Il bianco va detto qui: dentro UIHostingConfiguration non arriva il colore della pagina.
     private func words(_ size: CGSize) -> some View {
         VStack(spacing: 8) {
+            if let w = PText.clean(t.real?.says) { Text(w).font(av(14, .semi)).foregroundStyle(.white).lineLimit(1).minimumScaleFactor(0.8).padding(.horizontal, 8) }
             Text(t.name).font(av(30, .bold)).foregroundStyle(.white).multilineTextAlignment(.center).lineLimit(2).minimumScaleFactor(0.6)
                 .shadow(color: .black.opacity(0.6), radius: 5).padding(.horizontal, size.width * 0.08)
-            Text(PFmt.join([t.year, genresText(t.genres) ?? (t.isSeries ? "Serie" : "Film")], " • ")).font(av(14)).foregroundStyle(Color(hex: 0xd5d5da))
+            Text(PFmt.join([t.year, genresText(t.genres) ?? t.kindLabel], " • ")).font(av(14)).foregroundStyle(Color(hex: 0xd5d5da))
                 .lineLimit(1).padding(.horizontal, 8)
         }
         .padding(.bottom, size.height * 0.07)
@@ -489,20 +508,16 @@ private struct ResumeCard: View {
 
 // MARK: - pagine interne
 
-/// Film, Serie, Novità e raccolte: tre locandine per riga, con il filtro a pillola.
+/// Film, Serie e raccolte: tre locandine per riga, con il filtro a pillola.
 private struct CatalogPage: View {
-    enum Source { case movies, series, recent, genre(String), list([PTitle]) }
+    enum Source { case movies, series, genre(String), list([PTitle]) }
     @ObservedObject var s: PlatformSession
     let name: String
     let source: Source
-    @State private var filter: String
+    @State private var filter = Order.top
     @State private var titles: [PTitle] = []
     @State private var ready = false
 
-    init(s: PlatformSession, name: String, source: Source, filter: String = Order.top) {
-        self.s = s; self.name = name; self.source = source
-        _filter = State(initialValue: filter)
-    }
     private var options: [String] {
         if case .series = source { return Order.all + s.data.genres.map { $0.name } }
         return Order.all
@@ -530,7 +545,6 @@ private struct CatalogPage: View {
         switch source {
         case .movies: base = s.data.movies
         case .series: base = s.data.series
-        case .recent: base = s.data.recent
         case .genre(let g): base = s.data.titles(in: g)
         case .list(let l): base = l
         }
@@ -543,6 +557,20 @@ private struct CatalogPage: View {
     }
 }
 
+/// Novità: prima le sezioni ufficiali, poi gli arrivi nelle liste dell'utente.
+private struct NewPage: View {
+    @ObservedObject var s: PlatformSession
+    var body: some View {
+        VStack(spacing: 0) {
+            InnerHead(s: s, title: "Novità")
+            PScroll {
+                PRealRows(s: s, titleFont: av(15.5, .semi)) { x in CoverLine(s: s, title: x.title, titles: x.titles, ranked: x.ranked) }
+                CoverLine(s: s, title: Order.new, titles: s.data.recent)
+            }
+        }
+    }
+}
+
 /// Il pulsante «Disney+»: tutto il catalogo, una fila sotto l'altra.
 private struct BrandPage: View {
     @ObservedObject var s: PlatformSession
@@ -551,7 +579,7 @@ private struct BrandPage: View {
             InnerHead(s: s)
             PScroll {
                 Text("Disney+").font(av(28, .semi)).padding(.bottom, 6).accessibilityAddTraits(.isHeader)
-                CoverLine(s: s, title: Order.top, titles: s.data.top10)
+                CoverLine(s: s, title: s.data.ranked ? "I più votati nelle tue liste" : Order.top, titles: s.data.top10)
                 CoverLine(s: s, title: "Film", titles: Array(s.data.movies.prefix(20)))
                 CoverLine(s: s, title: "Serie", titles: Array(s.data.series.prefix(20)))
                 ForEach(s.data.genres.prefix(4)) { g in CoverLine(s: s, title: g.name, titles: Array(g.titles.prefix(20))) }
@@ -789,8 +817,13 @@ private struct FindTab: View {
         }
         .buttonStyle(PPress()).accessibilityLabel("Raccolta \(c.name)")
     }
-    @ViewBuilder private var results: some View {
+    /// Prima i titoli dell'utente, poi quelli ufficiali che non ha.
+    private var found: [PTitle] {
         let l = s.data.search(q)
+        return l + s.official(q, besides: Set(l.map { $0.id }))
+    }
+    @ViewBuilder private var results: some View {
+        let l = found
         if l.isEmpty {
             PEmpty(title: "Nessun risultato per «\(q.trimmingCharacters(in: .whitespaces))»", text: "Prova con una parola sola, il nome di un attore o un genere.")
         } else { CoverGrid(s: s, titles: l).padding(.top, 2) }

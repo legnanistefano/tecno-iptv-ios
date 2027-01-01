@@ -140,6 +140,28 @@ struct PArt: View {
                 }
             }
         }
+        // Titolo ufficiale: la data di arrivo o di uscita, e il segno se si può guardare dalle liste.
+        .overlay(alignment: named ? .topLeading : .bottom) { if let n = title.note, !n.isEmpty { PNote(text: n, band: !named) } }
+        .overlay(alignment: .topTrailing) {
+            if title.real?.mine == true {
+                PIcon("play", 10).padding(.leading, 1).frame(width: 20, height: 20).background(.black.opacity(0.65), in: Circle()).padding(5)
+                    .accessibilityLabel("Nelle tue liste")
+            }
+        }
+        .task(id: title.id) { if let r = title.real, !r.ready { RealNews.shared.fill(r.platform, r.key) } }
+    }
+}
+
+/// Riga breve sull'immagine: "5 gennaio".
+private struct PNote: View {
+    let text: String
+    let band: Bool
+    var body: some View {
+        Text(text).font(.system(size: 11.5, weight: .semibold)).foregroundStyle(.white).lineLimit(2).minimumScaleFactor(0.8).multilineTextAlignment(.center)
+            .padding(.horizontal, 6).padding(.vertical, 4)
+            .frame(maxWidth: band ? .infinity : nil)
+            .background(Color.black.opacity(0.72), in: RoundedRectangle(cornerRadius: band ? 0 : 5))
+            .padding(band ? 0 : 7)
     }
 }
 
@@ -528,7 +550,10 @@ private struct PTitleMenu: View {
     let resume: PResume?
     let listName: String
     var body: some View {
-        let saved = s.inList(t)
+        if t.real != nil, s.own(t) == nil { Button { s.show(t) } label: { Label("Apri la scheda", systemImage: "info.circle") } } else { mine }
+    }
+    @ViewBuilder private var mine: some View {
+        let t = s.own(self.t) ?? self.t, saved = s.inList(t)
         Button { s.play(t) } label: { Label(s.resume(of: t) == nil ? "Riproduci" : "Riprendi", systemImage: "play.fill") }
         Button { s.toggleList(t, name: listName) } label: {
             Label(saved ? "Togli da \(listName)" : "Aggiungi a \(listName)", systemImage: saved ? "minus.circle" : "plus.circle")

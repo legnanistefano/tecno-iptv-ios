@@ -123,7 +123,18 @@ private struct SkyChannelTag: View {
 /// Etichetta di un titolo: il suo genere (il fornitore non dice su quale canale va in onda).
 private struct SkyGenreTag: View {
     let t: PTitle
-    var body: some View { SkyBox(text: (t.genres.first ?? (t.isSeries ? "Serie TV" : "Film")).lowercased()) }
+    private var text: String { t.genres.first ?? (t.kindLabel == "Serie" ? "Serie TV" : t.kindLabel) }
+    var body: some View { if !text.isEmpty { SkyBox(text: text.lowercased()) } }
+}
+
+private extension PTitle {
+    /// Per l'immagine: la riga breve qui sta nel testo, sopra l'immagine coprirebbe etichetta e nome.
+    var skyArt: PTitle { var t = self; t.note = nil; return t }
+    /// Posto in classifica, giorno di arrivo o di uscita: solo titoli ufficiali.
+    var skyNote: String? {
+        let l = PFmt.join([rank.map { "Numero \($0) in Italia" }, note], ", ")
+        return l.isEmpty ? nil : l
+    }
 }
 
 private struct SkyPlay: View {
@@ -287,12 +298,13 @@ private struct SkyCard: View {
     var r: PResume?
     var body: some View {
         Button { if let r { s.play(r) } else { s.show(t) } } label: {
-            PArt(title: t, shape: .wide, showName: false)
+            PArt(title: t.skyArt, shape: .wide, showName: false)
                 .overlay { SkyShade() }
                 .overlay(alignment: .bottomLeading) {
                     VStack(alignment: .leading, spacing: 1) {
                         SkyGenreTag(t: t)
                         Text(name).font(SkyLook.font(14, .demi)).lineLimit(1)
+                        if let n = t.skyNote { Text(n).font(SkyLook.font(12)).lineLimit(1).minimumScaleFactor(0.85) }
                     }
                     .foregroundStyle(.white).padding(.horizontal, 7).padding(.bottom, 8)
                 }
@@ -301,7 +313,7 @@ private struct SkyCard: View {
                 .frame(width: 176, height: 99).skyEdge()
         }
         .buttonStyle(PPress())
-        .accessibilityLabel(PFmt.join([t.name, r?.episodeLabel, r?.leftLabel], ", "))
+        .accessibilityLabel(PFmt.join([t.name, t.skyNote, r?.episodeLabel, r?.leftLabel], ", "))
         .pMenu(t, s, resume: r)
     }
     private var name: String {
@@ -319,14 +331,15 @@ private struct SkyGrid: View {
             ForEach(titles) { t in
                 Button { s.show(t) } label: {
                     VStack(alignment: .leading, spacing: 5) {
-                        PArt(title: t, shape: .wide, showName: false)
+                        PArt(title: t.skyArt, shape: .wide, showName: false)
                             .overlay { SkyShade(from: 0.5, dark: 0.6) }
                             .overlay(alignment: .bottomLeading) { SkyGenreTag(t: t).padding(.horizontal, 7).padding(.bottom, 8) }
                             .aspectRatio(16 / 9, contentMode: .fit).skyEdge()
                         Text(t.name).font(SkyLook.font(14, .demi)).lineLimit(2).multilineTextAlignment(.leading)
+                        if let n = t.skyNote { Text(n).font(SkyLook.font(12)).foregroundStyle(SkyLook.soft).lineLimit(2).multilineTextAlignment(.leading) }
                     }
                 }
-                .buttonStyle(PPress()).accessibilityLabel(t.name).pMenu(t, s)
+                .buttonStyle(PPress()).accessibilityLabel(PFmt.join([t.name, t.skyNote], ", ")).pMenu(t, s)
             }
         }
         .padding(.horizontal, 16)
@@ -336,6 +349,8 @@ private struct SkyGrid: View {
 /// Immagine grande in cima, con etichetta e nome.
 private struct SkyHero<Art: View, Tag: View>: View {
     let name: String
+    /// "Arrivato il 1º gennaio"
+    var note: String?
     let action: () -> Void
     @ViewBuilder var art: () -> Art
     @ViewBuilder var tag: () -> Tag
@@ -347,12 +362,13 @@ private struct SkyHero<Art: View, Tag: View>: View {
                     VStack(alignment: .leading, spacing: 4) {
                         tag()
                         Text(name).font(SkyLook.font(24, .demi)).lineLimit(2).multilineTextAlignment(.leading).minimumScaleFactor(0.8)
+                        if let note, !note.isEmpty { Text(note).font(SkyLook.font(14)).lineLimit(1) }
                     }
                     .foregroundStyle(.white).padding(.horizontal, 16).padding(.bottom, 14)
                 }
                 .clipped().contentShape(Rectangle())
         }
-        .buttonStyle(.plain).accessibilityLabel(name)
+        .buttonStyle(.plain).accessibilityLabel(PFmt.join([name, note], ", "))
     }
 }
 
@@ -370,21 +386,26 @@ private struct SkyHomeTab: View {
             }
             PScroll(top: s.scrollTop) {
                 hero
-                onAir
                 started
+                PRealRows(s: s, titleFont: SkyLook.font(17, .demi)) { real($0) }
                 rows
+                PRealRows(s: s, part: .rest, titleFont: SkyLook.font(17, .demi)) { real($0) }
+                onAir
+                live
             }
         }
         .background(SkyLook.page.ignoresSafeArea())
     }
 
     @ViewBuilder private var hero: some View {
-        let l = Array(s.data.top10.prefix(4))
+        let new = s.hero, l = new.isEmpty ? Array(s.data.top10.prefix(4)) : new
         if !l.isEmpty {
-            PCarousel(items: l, height: PScreen.width * 9.4 / 16, page: $page) { t in
-                SkyHero(name: t.name, action: { s.show(t) }) { PArt(title: t, shape: .wide, showName: false) } tag: { SkyGenreTag(t: t) }
+            // I titoli ufficiali arrivano dopo e possono essere di meno.
+            let now = min(page, l.count - 1)
+            PCarousel(items: l, height: PScreen.width * 9.4 / 16, page: Binding(get: { now }, set: { page = $0 })) { t in
+                SkyHero(name: t.name, note: t.real?.says, action: { s.show(t) }) { PArt(title: t.skyArt, shape: .wide, showName: false) } tag: { SkyGenreTag(t: t) }
             }
-            .overlay(alignment: .topTrailing) { PDots(count: l.count, page: page, size: 5).padding(.top, 12).padding(.trailing, 14) }
+            .overlay(alignment: .topTrailing) { PDots(count: l.count, page: now, size: 5).padding(.top, 12).padding(.trailing, new.isEmpty ? 14 : 32) }      // accanto al segno «Nelle tue liste»
         }
     }
 
@@ -421,16 +442,20 @@ private struct SkyHomeTab: View {
         }.map { $0.element }
     }
 
+    private func real(_ x: RealShow) -> some View { SkyLine(title: x.title) { ForEach(x.titles) { SkyCard(s: s, t: $0) } } }
+
     @ViewBuilder private var rows: some View {
         let shows = self.shows
+        let fun = s.data.titles(inAny: ["Commedie", "Documentari", "Reality", "Talk show"])
+        titles(s.data.ranked ? "Le serie più votate nelle tue liste" : "Serie nelle tue liste", Array(shows.prefix(8)), all: shows)
+        titles("Intrattenimento nelle tue liste", Array(fun.prefix(20)), all: fun)
+        titles("Ultimi arrivi nelle tue liste", s.data.recent, all: s.data.recent)
+    }
+    @ViewBuilder private var live: some View {
         let sport = s.data.channels(.sport).filter { !$0.name.contains("24") }
         let cinema = s.data.channels(.cinema)
-        let fun = s.data.titles(inAny: ["Commedie", "Documentari", "Reality", "Talk show"])
         if !sport.isEmpty { SkyLine(title: "Dirette Sport") { ForEach(sport) { SkyLiveCard(s: s, c: $0, list: sport) } } }
-        titles("Le serie del momento", Array(shows.prefix(8)), all: shows)
         if !cinema.isEmpty { SkyLine(title: "Il cinema in onda") { ForEach(cinema) { SkyLiveCard(s: s, c: $0, list: cinema) } } }
-        titles("Il meglio dell’intrattenimento", Array(fun.prefix(20)), all: fun)
-        titles("Aggiunti di recente", s.data.recent, all: s.data.recent)
     }
     @ViewBuilder private func titles(_ name: String, _ l: [PTitle], all: [PTitle]) -> some View {
         if !l.isEmpty { SkyLine(title: name, action: { s.push(.grid(name, all)) }) { ForEach(l) { SkyCard(s: s, t: $0) } } }
@@ -699,8 +724,12 @@ private struct SkyFindPage: View {
             return w.allSatisfy { text.contains($0) }
         }
     }
+    /// Titoli ufficiali che l'utente non ha.
+    private var outside: [PTitle] {
+        s.official(q, besides: Set(s.data.search(q).map { $0.id }))
+    }
     @ViewBuilder private var results: some View {
-        let c = channels, l = s.data.search(q)
+        let c = channels, l = s.data.search(q) + outside
         if !c.isEmpty { SkyLine(title: "In onda") { ForEach(c) { SkyLiveCard(s: s, c: $0, list: c) } }.padding(.top, -14) }
         if !l.isEmpty {
             VStack(alignment: .leading, spacing: 8) { SkyLineTitle(text: "Titoli"); SkyGrid(s: s, titles: l) }.padding(.top, c.isEmpty ? 6 : 20)

@@ -70,6 +70,7 @@ enum TimApp: PlatformApp {
 // MARK: - playlist e menu
 
 @MainActor private func timPlaylist(_ t: PTitle, _ s: PlatformSession) {
+    guard let t = s.own(t) else { s.say("Nella playlist vanno solo i titoli delle tue liste"); return }
     s.say(s.store.toggleList(t, app: s.app) ? "Aggiunto alla playlist" : "Tolto dalla playlist")
 }
 
@@ -84,6 +85,10 @@ private struct TimMenu: View {
     let t: PTitle
     let resume: PResume?
     var body: some View {
+        // Titolo ufficiale che nelle liste non c'è: si può solo aprire la sua scheda.
+        if let own = s.own(t) { mine(own) } else { Button { s.show(t) } label: { Label("Apri la scheda", systemImage: "info.circle") } }
+    }
+    @ViewBuilder private func mine(_ t: PTitle) -> some View {
         let saved = s.inList(t)
         Button { s.play(t) } label: { Label(s.resume(of: t) == nil ? "Riproduci" : "Riprendi", systemImage: "play.fill") }
         Button { timPlaylist(t, s) } label: {
@@ -154,11 +159,11 @@ private struct TimProgress: View {
     }
 }
 
-/// Fascia rossa in cima all'immagine.
+/// Fascia rossa in cima all'immagine: titoli appena arrivati nelle liste dell'utente.
 private struct TimBand: View {
     var big = false
     var body: some View {
-        Text("NOVITÀ").font(.system(size: big ? 11 : 9, weight: .bold)).tracking(big ? 1.2 : 0.8).foregroundStyle(.white)
+        Text("ULTIMI ARRIVI").font(.system(size: big ? 11 : 9, weight: .bold)).tracking(big ? 1.2 : 0.8).foregroundStyle(.white)
             .frame(maxWidth: .infinity).frame(height: big ? 18 : 14).background(TimLook.red)
     }
 }
@@ -207,7 +212,7 @@ private struct TimPoster: View {
                 .aspectRatio(3 / 4, contentMode: .fit).frame(width: width)
                 .clipShape(RoundedRectangle(cornerRadius: 3))
         }
-        .buttonStyle(PPress()).accessibilityLabel(t.name).timMenu(t, s)
+        .buttonStyle(PPress()).accessibilityLabel(PFmt.join([t.name, t.note, t.real?.mine == true ? "nelle tue liste" : nil], ", ")).timMenu(t, s)
     }
 }
 /// Fila di locandine.
@@ -216,9 +221,20 @@ private struct TimPosters: View {
     let name: String
     let titles: [PTitle]
     var band = false
+    var limit = 20
     var body: some View {
         if !titles.isEmpty {
-            TimLine(title: name) { ForEach(titles.prefix(20)) { TimPoster(s: s, t: $0, band: band, width: TimLook.w(0.298)) } }
+            TimLine(title: name) { ForEach(titles.prefix(limit)) { TimPoster(s: s, t: $0, band: band, width: TimLook.w(0.298)) } }
+        }
+    }
+}
+/// Sezioni ufficiali con le locandine di TIM.
+private struct TimOfficial: View {
+    @ObservedObject var s: PlatformSession
+    var rest = false
+    var body: some View {
+        PRealRows(s: s, part: rest ? .rest : .first, inset: TimLook.inset, titleFont: .system(size: 21, weight: .medium)) { x in
+            TimPosters(s: s, name: x.title, titles: x.titles, limit: x.titles.count)
         }
     }
 }
@@ -251,12 +267,12 @@ private struct TimWide: View {
             }
             .frame(width: width, alignment: .leading)
         }
-        .buttonStyle(PPress()).accessibilityLabel("\(t.name), \(note)").timMenu(t, s, resume: r)
+        .buttonStyle(PPress()).accessibilityLabel(PFmt.join([t.name, t.note, note], ", ")).timMenu(t, s, resume: r)
     }
     private var note: String {
         if let r { return PFmt.join([r.episodeLabel, r.leftLabel], ", ") }
         let text = PFmt.join([t.year, t.genres.first], ", ")
-        return text.isEmpty ? (t.isSeries ? "Serie TV" : "Film") : text
+        return text.isEmpty ? (t.kindLabel == "Serie" ? "Serie TV" : t.kindLabel) : text
     }
 }
 
@@ -308,32 +324,40 @@ private struct TimHeroes: View {
                     }
                 }
                 .coordinateSpace(name: "timhero")
+                .id(titles.count)       // arrivano i titoli ufficiali: si riparte dal primo, mai oltre l'ultimo
                 .onPreferenceChange(TimOffsetKey.self) { [shown = $page, last = titles.count - 1] x in
                     let n = min(max(Int((x / step).rounded()), 0), last)
                     if n != shown.wrappedValue { shown.wrappedValue = n }
                 }
                 .frame(width: step, height: width * 9 / 16)
                 .frame(maxWidth: .infinity, alignment: .leading).padding(.leading, TimLook.w(0.033))
-                PDots(count: titles.count, page: page, off: Color(hex: 0x33415f), size: 6)
+                PDots(count: titles.count, page: min(page, titles.count - 1), off: Color(hex: 0x33415f), size: 6)
             }
             .padding(.top, 18).padding(.bottom, 9)
         }
     }
     private func card(_ t: PTitle, _ width: CGFloat) -> some View {
-        Button { s.show(t) } label: {
-            PArt(title: t, shape: .wide, showName: false)
+        // La data sta sopra il nome: la riga in fondo all'immagine lo coprirebbe.
+        var art = t
+        art.note = nil
+        let says = t.real?.says ?? ""
+        return Button { s.show(t) } label: {
+            PArt(title: art, shape: .wide, showName: false)
                 .overlay {
                     LinearGradient(stops: [.init(color: .clear, location: 0.5), .init(color: Color(hex: 0x00081e, 0.75), location: 1)], startPoint: .top, endPoint: .bottom)
                 }
                 .overlay(alignment: .bottom) {
-                    Text(t.name).font(.system(size: 28, weight: .heavy)).lineLimit(2).minimumScaleFactor(0.7).multilineTextAlignment(.center)
-                        .foregroundStyle(.white).shadow(color: .black.opacity(0.7), radius: 4, y: 1)
-                        .padding(.horizontal, width * 0.12).padding(.bottom, width * 0.045)
+                    VStack(spacing: 3) {
+                        if !says.isEmpty { Text(says).font(.system(size: 14, weight: .semibold)).lineLimit(2) }
+                        Text(t.name).font(.system(size: 28, weight: .heavy)).lineLimit(2).minimumScaleFactor(0.7)
+                    }
+                    .multilineTextAlignment(.center).foregroundStyle(.white).shadow(color: .black.opacity(0.7), radius: 4, y: 1)
+                    .padding(.horizontal, width * 0.12).padding(.bottom, width * 0.045)
                 }
                 .overlay(alignment: .top) { if band && t.isNew { TimBand(big: true) } }
                 .frame(width: width, height: width * 9 / 16).clipShape(RoundedRectangle(cornerRadius: 3))
         }
-        .buttonStyle(.plain).accessibilityLabel(t.name).timMenu(t, s)
+        .buttonStyle(.plain).accessibilityLabel(PFmt.join([t.name, says], ", ")).timMenu(t, s)
     }
 }
 
@@ -406,17 +430,19 @@ private struct TimHomeTab: View {
             } right: { TimHeadButtons(s: s) }
             PScroll(top: s.scrollTop) {
                 TimHeroes(s: s, titles: hero)
+                TimOfficial(s: s)
                 tiles
-                TimPosters(s: s, name: "Da non perdere", titles: picks)
-                TimPosters(s: s, name: "Aggiunti di recente", titles: s.data.recent)
+                TimPosters(s: s, name: s.data.ranked ? "I più votati nelle tue liste" : "Dalle tue liste", titles: picks)
+                TimPosters(s: s, name: "Ultimi arrivi nelle tue liste", titles: s.data.recent)
                 started
                 TimPosters(s: s, name: "Gialli e thriller", titles: s.data.titles(inAny: timMystery))
+                TimOfficial(s: s, rest: true)
             }
         }
     }
-    private var hero: [PTitle] { Array(s.data.top10.prefix(6)) }
+    private var hero: [PTitle] { s.hero.isEmpty ? Array(s.data.top10.prefix(6)) : s.hero }
 
-    /// I voti più alti fra i titoli che non sono già in cima o fra le novità.
+    /// I voti più alti fra i titoli che non sono già in cima o fra gli ultimi arrivi.
     private var picks: [PTitle] {
         let shown = Set(hero.map { $0.id })
         let l = s.data.titles.filter { !$0.isNew && !shown.contains($0.id) && $0.rating <= 9.4 }
@@ -484,18 +510,24 @@ private struct TimFindTab: View {
         let new = Array(s.data.recent.prefix(2))
         let l = new + s.data.top10.filter { !new.contains($0) }
         return VStack(spacing: 0) {
-            TimTitleText(text: "Tendenze attuali")
+            TimTitleText(text: s.data.ranked ? "Ultimi arrivi e più votati nelle tue liste" : "Dalle tue liste")
             grid(Array(l.prefix(10)))
         }
     }
     @ViewBuilder private var results: some View {
-        let l = s.data.search(q)
-        if l.isEmpty {
+        let l = s.data.search(q), other = official(l)
+        if l.isEmpty && other.isEmpty {
             PEmpty(title: "Nessun risultato", text: "Prova con una parola sola, per esempio il nome di un attore o un genere.")
         } else {
-            TimTitleText(text: s.data.movies.isEmpty ? "Serie" : "Titoli")
-            grid(l)
+            if !l.isEmpty { TimTitleText(text: s.data.movies.isEmpty ? "Serie" : "Titoli"); grid(l) }
+            if !other.isEmpty { TimTitleText(text: "Altri titoli di TIM Vision").padding(.top, l.isEmpty ? 0 : 14); grid(other) }
         }
+    }
+    /// Titoli ufficiali che non sono già fra i risultati, una volta sola.
+    private func official(_ hit: [PTitle]) -> [PTitle] {
+        let words = PText.key(q).split(separator: " ").map(String.init)
+        var seen = Set(hit.map { $0.id })
+        return s.shows.flatMap { $0.titles }.filter { t in words.allSatisfy { t.searchKey.contains($0) } && seen.insert(s.own(t)?.id ?? PTitle.bare(t.id)).inserted }
     }
     private func grid(_ l: [PTitle]) -> some View {
         LazyVGrid(columns: [GridItem(.flexible(), spacing: TimLook.w(0.041), alignment: .top), GridItem(.flexible(), alignment: .top)], spacing: 13) {
@@ -515,7 +547,7 @@ private struct TimSeriesTab: View {
             TimHead(s: s) { Text("") } right: { TimHeadButtons(s: s) }
             PScroll(top: s.scrollTop) {
                 TimHeroes(s: s, titles: hero, band: true)
-                TimPosters(s: s, name: "Novità TIM Vision", titles: new, band: true)
+                TimPosters(s: s, name: "Ultimi arrivi nelle tue liste", titles: new, band: true)
                 TimPosters(s: s, name: "Altri mondi", titles: s.data.titles(inAny: timWorlds))
                 TimPosters(s: s, name: "Gialli e thriller", titles: s.data.titles(inAny: timMystery))
                 if !s.data.genres.isEmpty {
@@ -528,8 +560,10 @@ private struct TimSeriesTab: View {
             }
         }
     }
-    /// Tre novità, poi i voti più alti.
+    /// Serie ufficiali; se non ce ne sono, tre ultimi arrivi delle liste e poi i voti più alti.
     private var hero: [PTitle] {
+        let real = s.hero.filter { $0.kindLabel == "Serie" }
+        if !real.isEmpty { return real }
         let new: [PTitle] = Array(s.data.recent.filter { $0.backdrop != nil }.prefix(3))
         let best: [PTitle] = s.data.top10.filter { !new.contains($0) }
         return Array((new + best).prefix(6))

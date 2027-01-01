@@ -3,7 +3,7 @@ import UIKit
 import XtreamKit
 
 // Rai per iPhone. Schede: Home, Dirette, Catalogo, Cerca, Altro.
-// Pagine interne (PRoute.page): "guide", "lists", "dl", "dl|<id titolo>", "apps", "cat|<nome>".
+// Pagine interne (PRoute.page): "guide", "lists", "dl", "dl|<id titolo>", "apps", "cat|<nome>", "real|<sezione ufficiale>".
 
 private enum Look {
     static let bg = Color(hex: 0x05051d)
@@ -68,7 +68,8 @@ enum RaiApp: PlatformApp {
     }
     private static func inner(_ p: String, _ s: PlatformSession) -> AnyView {
         if p.hasPrefix("cat|") { return AnyView(CategoryPage(s: s, cat: Cat.named(String(p.dropFirst(4)), s.data))) }
-        if p.hasPrefix("dl|"), let t = s.store.title(String(p.dropFirst(3))) {
+        if p.hasPrefix("real|") { return AnyView(ShowPage(s: s, id: String(p.dropFirst(5)))) }
+        if p.hasPrefix("dl|"), let t = s.store.find(String(p.dropFirst(3))) {
             return AnyView(DownloadTitlePage(s: s, m: s.store.model(for: t)))
         }
         switch p {
@@ -112,7 +113,7 @@ private struct Cat: Identifiable {
     private static let base: [Cat] = [
         Cat(name: "Tutte le serie", color: 0x3b2c86, texture: .bubbles, source: .all),
         Cat(name: "Commedie", color: 0x8d1390, texture: .bubbles, source: .genres(["Commedie"])),
-        Cat(name: "Novità", color: 0x087c88, texture: .beams, source: .fresh),
+        Cat(name: "Ultimi arrivi nelle tue liste", color: 0x087c88, texture: .beams, source: .fresh),
         Cat(name: "Dramma", color: 0xa81f56, texture: .bubbles, source: .genres(["Dramma"])),
         Cat(name: "Azione e avventura", color: 0x123c99, texture: .beams, source: .genres(["Azione e avventura", "Azione", "Avventura"])),
         Cat(name: "Crime", color: 0x6a130c, texture: .soft, source: .genres(crime)),
@@ -121,7 +122,7 @@ private struct Cat: Identifiable {
         Cat(name: "Documentari", color: 0x5f7030, texture: .curtain, source: .genres(["Documentari"])),
         Cat(name: "Romantico", color: 0xa94d16, texture: .beams, source: .genres(["Romantico"])),
         Cat(name: "Fantascienza e fantasy", color: 0x3c6a90, texture: .soft, source: .genres(["Fantascienza e fantasy", "Fantascienza", "Fantasy"])),
-        Cat(name: "I più votati", color: 0x1c7a6c, texture: .bubbles, source: .best)
+        Cat(name: "I più votati nelle tue liste", color: 0x1c7a6c, texture: .bubbles, source: .best)
     ]
     private static let spare: [(UInt32, Texture)] = [(0x6b5526, .soft), (0x4343c7, .beams), (0x8c1d4f, .waves), (0x0d6f86, .bubbles)]
 
@@ -282,7 +283,7 @@ private struct Shelf<C: View>: View {
         VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 8) {
                 if let icon { PIcon(icon, 19) }
-                Text(title).font(rf(17, .demi)).lineLimit(1).accessibilityAddTraits(.isHeader)
+                Text(title).font(rf(17, .demi)).lineLimit(2).accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 0)
                 if let action {
                     Button(action: action) {
@@ -316,17 +317,25 @@ private struct Posters: View {
     }
 }
 
-/// Locandina 3:4 con la striscia azzurra delle novità.
+/// Titolo delle liste che la fonte ufficiale dà fra quelli appena arrivati.
+@MainActor private func arrived(_ t: PTitle, _ s: PlatformSession) -> Bool {
+    t.real == nil && (s.show("nov")?.titles ?? []).contains { x in
+        s.mine[x.rawID] == t && !(x.real?.says.hasPrefix("Annunciato") ?? false)
+    }
+}
+
+/// Locandina 3:4 con la striscia azzurra delle novità (quelle ufficiali hanno già la data).
 private struct Post: View {
     @ObservedObject var s: PlatformSession
     let t: PTitle
     var width: CGFloat?
     var number: Int?
     var body: some View {
+        let new = arrived(t, s)
         Button { s.show(t) } label: {
             PArt(title: t)
                 .overlay(alignment: .top) {
-                    if t.isNew {
+                    if new {
                         Text("NOVITÀ").font(rf(9, .bold)).foregroundStyle(Look.bg).frame(maxWidth: .infinity).frame(height: 13).background(Look.badge)
                     }
                 }
@@ -335,7 +344,7 @@ private struct Post: View {
                 .clipShape(RoundedRectangle(cornerRadius: Look.radius))
         }
         .buttonStyle(PPress())
-        .accessibilityLabel(PFmt.join([number.map { "Numero \($0)" }, t.name, t.isNew ? "novità" : nil], ", "))
+        .accessibilityLabel(PFmt.join([number.map { "Numero \($0)" }, t.name, t.note, new ? "novità" : nil, t.real?.mine == true ? "nelle tue liste" : nil], ", "))
         .pMenu(t, s, listName: "Salvati")
     }
 }
@@ -581,13 +590,15 @@ private struct Headline: View {
     let size: CGFloat
     private var kick: String? {
         let t = m.title
-        if t.isNew { return t.isSeries ? "Aggiunta di recente" : "Aggiunto di recente" }
-        return s.data.ranked && s.data.top10.contains(t) ? (t.isSeries ? "Tra le serie più votate" : "Tra i più votati") : nil
+        if let r = t.real { return PText.clean(r.says) }
+        if t.isNew { return "\(t.isSeries ? "Arrivata" : "Arrivato") da poco nelle tue liste" }
+        return s.data.ranked && s.data.top10.contains(t) ? "Tra i più votati nelle tue liste" : nil
     }
     private var facts: [String] {
         let seasons = m.seasons.filter { $0.number > 0 }.count
         let length: String? = m.title.isSeries ? (seasons > 0 ? PFmt.seasons(seasons) : nil) : m.minutes.map { PFmt.minutes($0) }
-        return [m.year, m.genres.first, length].compactMap { $0 }
+        // Dei titoli ufficiali la durata non si sa: si dice che cosa sono.
+        return [m.year, m.genres.first, m.title.real == nil ? length : m.title.kindLabel].compactMap { $0 }.filter { !$0.isEmpty }
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -618,7 +629,7 @@ private struct PlayButton: View {
         Button { s.play(m.title) } label: {
             HStack(spacing: 10) {
                 PIcon("play", 16)
-                Text("RIPRODUCI")
+                Text(s.playLabel(m.title, "Riproduci").uppercased()).lineLimit(1).minimumScaleFactor(0.8)
                 Spacer(minLength: 0)
                 if let label { Text(label) }
             }
@@ -626,7 +637,7 @@ private struct PlayButton: View {
             .background(Look.go, in: RoundedRectangle(cornerRadius: 3))
             .padding(.vertical, 4).contentShape(Rectangle())
         }
-        .buttonStyle(PPress(scale: 0.98)).accessibilityLabel(PFmt.join(["Riproduci", label], " "))
+        .buttonStyle(PPress(scale: 0.98)).accessibilityLabel(PFmt.join([s.playLabel(m.title, "Riproduci"), label], " "))
     }
 }
 
@@ -646,14 +657,19 @@ private struct Hero: View {
                 PlayButton(s: s, m: m).padding(.top, 16)
                 HStack(spacing: 62) {
                     small("info", "Info") { s.show(t) }
-                    small(s.inList(t) ? "check" : "plus", "Salva") { s.toggleList(t, name: "Salvati") }
-                        .accessibilityAddTraits(s.inList(t) ? .isSelected : [])
+                    if !s.outside(t) {
+                        small(s.inList(t) ? "check" : "plus", "Salva") { s.toggleList(t, name: "Salvati") }
+                            .accessibilityAddTraits(s.inList(t) ? .isSelected : [])
+                    }
                 }
                 .padding(.top, 8)
             }
             .padding(.horizontal, 16).padding(.top, -cq(20))
         }
-        .task(id: ObjectIdentifier(m)) { await m.load(app: s.app) }
+        .task(id: ObjectIdentifier(m)) {
+            if let r = t.real, !r.ready { RealNews.shared.fill(r.platform, r.key) }
+            await m.load(app: s.app)
+        }
     }
     private func small(_ icon: String, _ label: String, _ action: @escaping () -> Void) -> some View {
         Button(action: action) {
@@ -673,13 +689,16 @@ private func crossing(_ flag: Binding<Bool>, at y: CGFloat) -> Binding<CGFloat> 
     })
 }
 
+/// I voti li dà il fornitore: non è una classifica della Rai.
+private func votedTitle(_ d: PlatformData) -> String { d.ranked ? "I più votati nelle tue liste" : "In evidenza nelle tue liste" }
+
 private struct HomeTab: View {
     @ObservedObject var s: PlatformSession
     @State private var down = false
 
     private var hero: PTitle? {
         let d = s.data
-        return d.top10.first { $0.isNew } ?? d.recent.first { $0.backdrop != nil } ?? d.titles.first
+        return s.hero.first ?? d.top10.first { $0.isNew } ?? d.recent.first { $0.backdrop != nil } ?? d.titles.first
     }
 
     var body: some View {
@@ -687,8 +706,11 @@ private struct HomeTab: View {
         ZStack(alignment: .topLeading) {
             PScroll(offset: crossing($down, at: 30), top: s.scrollTop) {
                 if let h { Hero(s: s, m: s.store.model(for: h)) } else { PEmpty(title: "Niente da mostrare").padding(.top, 40) }
+                PRealRows(s: s, inset: 9, titleFont: rf(17, .demi)) { official($0) }
                 first(h)
                 second
+                PRealRows(s: s, part: .rest, inset: 9, titleFont: rf(17, .demi)) { official($0) }
+                live
             }
             TopFill()
             Button { s.back() } label: {
@@ -700,20 +722,29 @@ private struct HomeTab: View {
         }
     }
 
-    @ViewBuilder private func first(_ h: PTitle?) -> some View {
-        let live = channels(s), res = s.resumes, best = s.data.top10
-        Posters(s: s, title: "Da Non Perdere", titles: s.data.recent.filter { $0 != h }, top: 38)
-        if !live.isEmpty {
-            Shelf(title: "In Diretta", icon: "rai-waves", more: "Vedi tutte le dirette", action: { s.go("dir") }, spacing: 9) {
-                ForEach(live) { c in LiveCard(s: s, c: c, list: live, width: cq(72), height: max(112, cq(28))) }
+    /// Una sezione ufficiale con le file di questa pagina.
+    @ViewBuilder private func official(_ x: RealShow) -> some View {
+        if x.ranked {
+            Shelf(title: x.title) {
+                ForEach(Array(x.titles.enumerated()), id: \.element.id) { i, t in Ranked(s: s, t: t, number: t.rank ?? i + 1) }
             }
+        } else {
+            Posters(s: s, title: x.title, titles: x.titles, action: x.titles.count > 12 ? { s.push(.page("real|\(x.id)")) } : nil)
         }
+    }
+    @ViewBuilder private func first(_ h: PTitle?) -> some View {
+        let res = s.resumes, best = s.data.top10, shown = h.flatMap { s.own($0) }
         if !res.isEmpty {
             Shelf(title: "Continua a guardare") { ForEach(res) { ResumeCard(s: s, r: $0) } }
         }
-        if best.count > 2 {
-            Shelf(title: !s.data.ranked ? "In evidenza" : s.data.movies.isEmpty ? "Top 10 serie" : "Top 10") {
-                ForEach(Array(best.enumerated()), id: \.element.id) { i, t in Ranked(s: s, t: t, number: i + 1) }
+        Posters(s: s, title: "Ultimi arrivi nelle tue liste", titles: s.data.recent.filter { $0 != shown })
+        if best.count > 2 { Posters(s: s, title: votedTitle(s.data), titles: best) }
+    }
+    @ViewBuilder private var live: some View {
+        let l = channels(s)
+        if !l.isEmpty {
+            Shelf(title: "In Diretta", icon: "rai-waves", more: "Vedi tutte le dirette", action: { s.go("dir") }, spacing: 9) {
+                ForEach(l) { c in LiveCard(s: s, c: c, list: l, width: cq(72), height: max(112, cq(28))) }
             }
         }
     }
@@ -1101,7 +1132,7 @@ private struct CategoryPage: View {
             return x.count > 1 ? PGenre(name: g.name, titles: x) : nil
         }
         return LazyVStack(spacing: 0) {
-            Posters(s: s, title: "Da non perdere", titles: best, big: true, top: 14) { s.push(.grid(cat.name, best)) }
+            Posters(s: s, title: best.contains { $0.rating > 0 } ? "I più votati nelle tue liste" : "Tutti i titoli", titles: best, big: true, top: 14) { s.push(.grid(cat.name, best)) }
             ForEach(groups) { g in
                 Posters(s: s, title: g.name, titles: g.titles, big: true, top: 22,
                         action: g.titles.count > 3 ? { s.push(.grid(g.name, g.titles)) } : nil)
@@ -1119,6 +1150,16 @@ private struct GridPage: View {
             PageHead(s: s, title: name)
             PScroll { if titles.isEmpty { PEmpty(title: "Niente da mostrare") } else { Grid3(s: s, titles: titles) } }
         }
+    }
+}
+
+/// Tutti i titoli di una sezione ufficiale: si rilegge dalla sessione, le locandine arrivano mentre si guarda.
+private struct ShowPage: View {
+    @ObservedObject var s: PlatformSession
+    let id: String
+    var body: some View {
+        let x = s.show(id)
+        GridPage(s: s, name: x?.title ?? "Rai", titles: x?.titles ?? [])
     }
 }
 
@@ -1162,20 +1203,20 @@ private struct FindTab: View {
 
     private var explore: some View {
         VStack(spacing: 0) {
-            Posters(s: s, title: s.data.ranked ? "I più votati" : "In evidenza", titles: s.data.top10, big: true, top: 14)
+            Posters(s: s, title: votedTitle(s.data), titles: s.data.top10, big: true, top: 14)
             SmallTitle("Esplora per")
             Tiles(s: s, cats: Cat.list(s.data), inset: 9)
         }
     }
 
-    /// Prima i nomi, poi generi e attori; anche i nomi dei riquadri del catalogo ("crime").
+    /// Prima i nomi, poi generi e attori; anche i nomi dei riquadri del catalogo ("crime"). In fondo i titoli ufficiali che non sono nelle liste.
     private var found: [PTitle] {
         let k = key
         let hits = s.data.search(q)
         let byName = hits.filter { PText.key($0.name).contains(k) }
         let cats: [PTitle] = k.count > 3 ? Cat.list(s.data).filter { PText.key($0.name).hasPrefix(k) }.flatMap { $0.titles(s.data) } : []
         var seen = Set<String>()
-        return Array((byName + hits + cats).filter { seen.insert($0.id).inserted }.prefix(90))
+        return Array((byName + hits + cats).filter { seen.insert($0.id).inserted }.prefix(90)) + s.official(q, besides: seen)
     }
 
     @ViewBuilder private var results: some View {

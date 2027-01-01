@@ -55,7 +55,7 @@ enum DiscoveryApp: PlatformApp {
             if id.hasPrefix("ch|"), let c = s.data.channels.first(where: { $0.id == String(id.dropFirst(3)) }) {
                 return AnyView(DvChannelPage(s: s, c: c))
             }
-            return AnyView(DvGridPage(s: s, name: "Novità", titles: s.data.recent))
+            return AnyView(DvNews(s: s))
         }
     }
     static func controls(_ c: PlayerSkinContext) -> AnyView { AnyView(DvControls(c: c)) }
@@ -144,7 +144,10 @@ private struct DvHead: View {
     /// Ultima novità già vista: il puntino azzurro compare solo se ne è arrivata un'altra.
     @AppStorage("pf.discovery.novita") private var seen = ""
 
-    private var newest: String { s.data.recent.first?.id ?? "" }
+    /// Vuoto finché le fonti non hanno risposto: il puntino non deve accendersi e spegnersi.
+    private var newest: String {
+        s.shows.isEmpty ? "" : (s.show("nov")?.titles.first).map { PTitle.bare($0.id) } ?? s.data.recent.first?.id ?? ""
+    }
 
     var body: some View {
         let small = PScreen.width <= 385
@@ -164,7 +167,7 @@ private struct DvHead: View {
 
     private var pill: some View {
         HStack(spacing: 0) {
-            Button { seen = newest; s.push(.page("new")) } label: {
+            Button { if !newest.isEmpty { seen = newest }; s.push(.page("new")) } label: {
                 PIcon("discovery-bell", 25)
                     .overlay(alignment: .topTrailing) {
                         if !newest.isEmpty, seen != newest { Circle().fill(Look.light).frame(width: 8, height: 8) }
@@ -209,16 +212,20 @@ private struct DvPoster: View {
             Button { s.show(t) } label: {
                 PArt(title: t, size: "w500").aspectRatio(2 / 3, contentMode: .fit).frame(width: width).clipShape(Rectangle())
             }
-            .buttonStyle(PPress()).accessibilityLabel(t.name).pMenu(t, s)
-            RadialGradient(colors: [.black.opacity(0.55), .clear], center: .topTrailing, startRadius: 0, endRadius: 46)
-                .frame(width: 60, height: 60).allowsHitTesting(false)
-            Button { s.present([.medium]) { DvMenu(s: s, m: s.store.model(for: t)) } } label: {
-                VStack(spacing: 3.5) { ForEach(0..<3, id: \.self) { _ in Circle().frame(width: 3.5, height: 3.5) } }
-                    .padding(.trailing, 8).padding(.top, 9)
-                    .frame(width: 44, height: 44, alignment: .topTrailing).contentShape(Rectangle())
-            }
-            .buttonStyle(PPress()).accessibilityLabel("Altre azioni per \(t.name)")
+            .buttonStyle(PPress()).accessibilityLabel(PFmt.join([t.name, t.note, t.real?.mine == true ? "nelle tue liste" : nil], ", ")).pMenu(t, s)
+            // Titoli ufficiali: in quell'angolo c'è il segno «nelle tue liste», e il foglio vale solo per i titoli del fornitore.
+            if t.real == nil { dots }
         }
+    }
+    @ViewBuilder private var dots: some View {
+        RadialGradient(colors: [.black.opacity(0.55), .clear], center: .topTrailing, startRadius: 0, endRadius: 46)
+            .frame(width: 60, height: 60).allowsHitTesting(false)
+        Button { s.present([.medium]) { DvMenu(s: s, m: s.store.model(for: t)) } } label: {
+            VStack(spacing: 3.5) { ForEach(0..<3, id: \.self) { _ in Circle().frame(width: 3.5, height: 3.5) } }
+                .padding(.trailing, 8).padding(.top, 9)
+                .frame(width: 44, height: 44, alignment: .topTrailing).contentShape(Rectangle())
+        }
+        .buttonStyle(PPress()).accessibilityLabel("Altre azioni per \(t.name)")
     }
 }
 
@@ -263,6 +270,18 @@ private struct DvTitles: View {
         if !titles.isEmpty { DvLine(title: title) { ForEach(titles) { DvPoster(s: s, t: $0, width: Look.poster) } } }
     }
 }
+
+/// Sezioni ufficiali con le locandine di discovery+.
+private struct DvReal: View {
+    let s: PlatformSession
+    var part: PRealRows<DvTitles>.Part = .first
+    var body: some View {
+        PRealRows(s: s, part: part, inset: Look.side, titleFont: .system(size: 16.5, weight: .bold)) { x in DvTitles(s: s, title: x.title, titles: x.titles) }
+    }
+}
+private let dvRecent = "Ultimi arrivi nelle tue liste"
+/// I voti li dà il fornitore: non è una classifica.
+private func dvTop(_ d: PlatformData) -> String { d.ranked ? "I più votati nelle tue liste" : "In evidenza nelle tue liste" }
 
 private struct DvPlayMark: View {
     var body: some View {
@@ -548,28 +567,31 @@ private struct DvHome: View {
     var body: some View {
         DvPage(scroll: scroll, top: top) { DvHead(s: s) } content: {
             if best.isEmpty { Color.clear.frame(height: PScreen.top + 60) }
-            if s.data.titles.isEmpty { PEmpty(title: "Nessuna serie", text: "Nella lista del tuo fornitore non ci sono serie di discovery+.") }
+            if s.data.titles.isEmpty, best.isEmpty { PEmpty(title: "Nessuna serie", text: "Nella lista del tuo fornitore non ci sono serie di discovery+.") }
             hero
+            DvReal(s: s)
             DvTitles(s: s, title: "Consigliati per te", titles: suggested)
             genres
             resumes
-            DvTitles(s: s, title: "In primo piano", titles: fresh)
+            DvTitles(s: s, title: "In primo piano nelle tue liste", titles: fresh)
+            DvTitles(s: s, title: dvTop(s.data), titles: s.hero.isEmpty ? Array(s.data.top10.dropFirst(3)) : s.data.top10)
+            DvTitles(s: s, title: dvRecent, titles: s.data.recent)
+            DvReal(s: s, part: .rest)
             channels
-            DvTitles(s: s, title: "Di tendenza", titles: Array(s.data.top10.dropFirst(3)))
-            DvTitles(s: s, title: "Aggiunti di recente", titles: s.data.recent)
         }
         .onChange(of: s.scrollTop) { v in if s.tab == "home" { top = v } }
     }
 
-    private var best: [PTitle] { Array(s.data.top10.prefix(5)) }
+    private var best: [PTitle] { let real = s.hero; return real.isEmpty ? Array(s.data.top10.prefix(5)) : real }
 
     @ViewBuilder private var hero: some View {
-        let l = best, h = max(Look.height * 0.8, 420)
+        // I titoli ufficiali arrivano a pagina aperta: l'elenco può accorciarsi.
+        let l = best, h = max(Look.height * 0.8, 420), now = min(page, max(l.count - 1, 0))
         if !l.isEmpty {
-            PCarousel(items: l, height: h, page: $page) { DvHero(s: s, t: $0).ignoresSafeArea() }     // le pagine non devono restringersi sotto l'orologio
+            PCarousel(items: l, height: h, page: Binding(get: { min(page, max(l.count - 1, 0)) }, set: { page = $0 })) { DvHero(s: s, t: $0).ignoresSafeArea() }     // le pagine non devono restringersi sotto l'orologio
                 .overlay(alignment: .bottom) {
                     HStack(spacing: 16) {
-                        ForEach(l.indices, id: \.self) { i in Circle().fill(i == page ? Color.white : Color(hex: 0x4e5673)).frame(width: 9, height: 9) }
+                        ForEach(l.indices, id: \.self) { i in Circle().fill(i == now ? Color.white : Color(hex: 0x4e5673)).frame(width: 9, height: 9) }
                     }
                     .padding(.bottom, 8).allowsHitTesting(false).accessibilityHidden(true)
                 }
@@ -626,12 +648,14 @@ private struct DvHero: View {
                 .overlay(alignment: .bottom) { words }
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain).accessibilityLabel(t.name)
+        .buttonStyle(.plain).accessibilityLabel(PFmt.join([t.name, t.real?.says], ", "))
+        .task(id: t.id) { if let r = t.real, !r.ready { RealNews.shared.fill(r.platform, r.key) } }
     }
     private var words: some View {
         VStack(spacing: 0) {
+            if let w = PText.clean(t.real?.says) { Text(PFmt.capital(w)).font(.system(size: 14, weight: .semibold)).shadow(color: .black.opacity(0.5), radius: 4).padding(.bottom, 8) }
             Text(t.name).font(.system(size: 44, weight: .heavy)).lineLimit(3).minimumScaleFactor(0.55).shadow(color: .black.opacity(0.5), radius: 6)
-            Text(PFmt.join([t.year, t.genres.first], "   ")).font(.system(size: 12.5)).tracking(0.5).padding(.top, 12)
+            Text(PFmt.join([t.year, t.real == nil ? nil : t.kindLabel, t.genres.first], "   ")).font(.system(size: 12.5)).tracking(0.5).padding(.top, 12)
             Text(t.plot ?? " ").font(.system(size: 15)).lineSpacing(2).foregroundStyle(Color(hex: 0xf0f0f2))
                 .lineLimit(2, reservesSpace: true).padding(.top, 5)
         }
@@ -779,17 +803,42 @@ private struct DvFind: View {
     @ViewBuilder private var results: some View {
         let key = PText.key(q).trimmingCharacters(in: .whitespaces)
         let ch = s.data.channels.filter { PText.key(PFmt.join([$0.name, s.now($0)?.title])).contains(key) }
-        let l = s.data.search(q)
+        // Quelli che stanno in un'altra cartella delle liste vanno con i titoli dell'utente.
+        let real = official(key), l = s.data.search(q) + real.filter { !s.outside($0) }, more = real.filter { s.outside($0) }
         if !ch.isEmpty { DvLine(title: "Canali") { ForEach(ch) { DvChannel(s: s, c: $0) } } }
         if !l.isEmpty {
             DvHeading(s.data.movies.isEmpty ? "Serie" : "Titoli").padding(.top, 21).padding(.bottom, 9)
             DvGrid(s: s, titles: l)
         }
-        if ch.isEmpty, l.isEmpty { PEmpty(title: "Nessun risultato", text: "Prova con una parola sola, il nome di un genere o quello di un canale.") }
+        if !more.isEmpty {
+            DvHeading("Su discovery+, non nelle tue liste").padding(.top, 24).padding(.bottom, 9)
+            DvGrid(s: s, titles: more)
+        }
+        if ch.isEmpty, l.isEmpty, more.isEmpty { PEmpty(title: "Nessun risultato", text: "Prova con una parola sola, il nome di un genere o quello di un canale.") }
+    }
+    /// Titoli ufficiali che non sono fra quelli della cartella.
+    private func official(_ key: String) -> [PTitle] {
+        s.official(key, besides: Set(s.data.search(key).map { $0.id }))
     }
 }
 
 // MARK: - pagine interne
+
+/// Novità: le sezioni ufficiali, poi gli ultimi arrivi delle liste.
+private struct DvNews: View {
+    @ObservedObject var s: PlatformSession
+    @State private var scroll = DvScroll()
+    var body: some View {
+        DvPage(scroll: scroll) { DvInnerHead(s: s) { DvRoundButton("cast", "Trasmetti") { s.castHint() } } } content: {
+            DvPageTitle(text: "Novità").padding(.bottom, -14)
+            DvReal(s: s)
+            if !s.data.recent.isEmpty {
+                DvHeading(dvRecent).padding(.top, 24).padding(.bottom, 9)
+                DvGrid(s: s, titles: s.data.recent)
+            }
+        }
+    }
+}
 
 private struct DvPageTitle: View {
     let text: String
@@ -902,11 +951,11 @@ private struct DvChannelPage: View {
         let names = s.data.genres.prefix(6).map { $0.name }
         let on = genre.isEmpty ? (names.first ?? "") : genre
         let now = DvPrograms.title(s.now(c), s)
-        DvTitles(s: s, title: now.map { "Simili a \($0.name)" } ?? "Per te",
+        DvTitles(s: s, title: now.map { "Simili a \($0.name)" } ?? dvRecent,
                  titles: now.map { s.data.similar(to: $0) } ?? Array(s.data.recent.prefix(10)))
         if !names.isEmpty {
             DvChips(items: names, on: on) { genre = $0 }.padding(.top, 20)
-            DvTitles(s: s, title: "Popolare su discovery+", titles: Array(s.data.titles(in: on).sorted { $0.rating > $1.rating }.prefix(10))).id(on)
+            DvTitles(s: s, title: dvTop(s.data), titles: Array(s.data.titles(in: on).sorted { $0.rating > $1.rating }.prefix(10))).id(on)
         }
     }
 }

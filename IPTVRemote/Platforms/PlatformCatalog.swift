@@ -5,7 +5,9 @@ import XtreamKit
 // classifica e canali di ognuna. Stesse regole della versione TV. Tutto fuori dal main thread.
 
 enum PlatformID: String, CaseIterable, Identifiable, Hashable, Codable, Sendable {
-    case netflix, prime, disney, sky, apple, paramount, discovery, mediaset, rai, tim
+    // L'ordine è quello della Home e delle regole qui sotto: la prima che riconosce una cartella se la prende.
+    case netflix, prime, disney, sky, apple, paramount, hbomax, dazn, discovery, mediaset, infinity, rai, tim
+    case crunchyroll, mubi, la7, pluto, rakuten, samsung
 
     var id: String { rawValue }
     var name: String {
@@ -20,6 +22,15 @@ enum PlatformID: String, CaseIterable, Identifiable, Hashable, Codable, Sendable
         case .mediaset: return "Mediaset Infinity"
         case .rai: return "Rai"
         case .tim: return "TIM Vision"
+        case .hbomax: return "HBO Max"
+        case .dazn: return "DAZN"
+        case .infinity: return "Infinity+"
+        case .crunchyroll: return "Crunchyroll"
+        case .mubi: return "MUBI"
+        case .la7: return "La7"
+        case .pluto: return "Pluto TV"
+        case .rakuten: return "Rakuten TV"
+        case .samsung: return "Samsung TV Plus"
         }
     }
     /// Disegno nostro (non il marchio ufficiale), in Assets.xcassets.
@@ -31,13 +42,22 @@ enum PlatformID: String, CaseIterable, Identifiable, Hashable, Codable, Sendable
         case .netflix: return #"netflix"#
         case .prime: return #"amazon|\bprime\b(?!\s*vision)"#
         case .disney: return #"disney"#
-        case .sky: return #"\bsky\b"#
+        case .sky: return #"\bsky\b|\bnow\s*tv\b"#
         case .apple: return #"apple\s*(tv|\+)"#
         case .paramount: return #"paramount"#
         case .discovery: return #"discovery"#
-        case .mediaset: return #"mediaset|\binfinity\b(?!\s*(war|saga))"#
+        case .mediaset: return #"mediaset"#
         case .rai: return #"\brai(\s*play)?\b"#
         case .tim: return #"\btim\s*vision"#
+        case .hbomax: return #"\bhbo"#
+        case .dazn: return #"\bdazn\b"#
+        case .infinity: return #"\binfinity\b(?!\s*(war|saga))"#
+        case .crunchyroll: return #"crunchyroll"#
+        case .mubi: return #"\bmubi\b"#
+        case .la7: return #"\bla\s?7\b"#
+        case .pluto: return #"\bpluto\s*tv\b"#
+        case .rakuten: return #"\brakuten\b"#
+        case .samsung: return #"\bsamsung\s*tv\b"#
         }
     }
 
@@ -49,9 +69,22 @@ enum PlatformID: String, CaseIterable, Identifiable, Hashable, Codable, Sendable
         case .mediaset: return #"^(rete\s*4|canale\s*5|italia\s*[12]\b|20\s*mediaset|mediaset|la\s*5|cine\s*34|iris|focus|top\s*crime|boing|cartoonito|tg\s*com)"#
         case .discovery: return #"^(nove|real\s*time|dmax|giallo|food\s*network|motor\s*trend|k2|frisbee|hgtv|warner\s*tv|discovery)\b"#
         case .prime: return #"^(amazon\s*prime|prime\s*video)"#
+        case .dazn: return #"^(dazn\b|event\s+\d)"#
+        case .la7: return #"^la\s*7(?!\d)"#
         default: return nil
         }
     }
+    /// Canali riconosciuti dal nome intero, con la parentesi: "Cinema (Samsung)".
+    fileprivate var rawChannelPattern: String? {
+        switch self {
+        case .pluto: return #"pluto\s*tv"#
+        case .rakuten: return #"\(\s*rakuten"#
+        case .samsung: return #"\(\s*samsung"#
+        default: return nil
+        }
+    }
+    /// Aggiunte insieme alle fonti ufficiali: niente canali stranieri.
+    fileprivate var onlyItalian: Bool { self == .dazn || self == .la7 || rawChannelPattern != nil }
 }
 
 // MARK: - modelli
@@ -85,12 +118,36 @@ struct PTitle: Identifiable, Hashable, Sendable {
     var otherIDs: [String] = []
     /// Serie con lo stesso nome in altre cartelle: da lì si prendono solo le stagioni che mancano del tutto.
     var elsewhere: [String] = []
+    /// Titolo che viene dalla fonte ufficiale e non dalle liste: dice dove trovarne la scheda in `RealNews`.
+    var real: RealRef?
+    /// Riga breve sull'immagine: "5 gennaio", "Stagione 2, 5 gennaio".
+    var note: String?
+    /// Posto in classifica, solo se lo dà la fonte.
+    var rank: Int?
+    /// "Film" o "Serie"; vuoto se la fonte non lo dice.
+    var kindLabel: String { real?.unsure == true ? "" : isSeries ? "Serie" : "Film" }
     /// Tutti gli id di questa piattaforma, il principale per primo.
     var rawIDs: [String] { [rawID] + otherIDs }
 
     var isSeries: Bool { kind == .series }
     static func == (a: PTitle, b: PTitle) -> Bool { a.id == b.id }
     func hash(into h: inout Hasher) { h.combine(id) }
+}
+
+/// Da dove viene un titolo ufficiale.
+struct RealRef: Hashable, Sendable {
+    let platform: String
+    let key: String
+    /// "Arrivato il 1º gennaio"
+    var says = ""
+    /// Non ancora uscito.
+    var future = false
+    /// La fonte non dice se è un film o una serie.
+    var unsure = false
+    /// C'è anche nelle liste dell'utente: si può guardare subito.
+    var mine = false
+    /// Locandina e trama già complete.
+    var ready = true
 }
 
 struct PGenre: Identifiable, Hashable, Sendable {
@@ -280,6 +337,9 @@ enum PlatformBuilder {
     private static let langStart = PText.regex("^" + codes + #"\s*"# + sep)
     private static let langEnd = PText.regex(#"[\[\(|]\s*"# + codes + #"\s*[\]\)]?\s*$"#)
     private static let folderRules = PlatformID.allCases.map { ($0, PText.regex($0.folderPattern)) }
+    private static let rawChannelRules = PlatformID.allCases.compactMap { p in p.rawChannelPattern.map { (p, PText.regex($0)) } }
+    private static let foreign = PText.regex(#"\s(ru|pl|de|es|fr|tr|uk|ro|pt|nl|gr|al|ar)$"#)
+    private static let daznFolder = PText.regex(#"\bdazn\b"#)
     private static let channelRules = PlatformID.allCases.compactMap { p in p.channelPattern.map { (p, PText.regex($0)) } }
 
     static func folderLanguage(_ raw: String) -> Int {
@@ -318,7 +378,6 @@ enum PlatformBuilder {
         }
         var found = pick([0, 1])
         if found.isEmpty { found = pick([2]) }
-        guard !found.isEmpty else { return [] }
 
         // Una sola passata sul catalogo: titoli raggruppati per cartella.
         let wantedS = found.reduce(into: Set<String>()) { $0.formUnion($1.1) }
@@ -347,15 +406,18 @@ enum PlatformBuilder {
             }.map { $0.id }.prefix(4))
         }
 
-        return found.compactMap { (p, s, m) -> PlatformData? in
+        let built = found.map { (p, s, m) -> PlatformData in
             // Cartelle e titoli nell'ordine del fornitore.
             let shows = input.seriesCats.filter { s.contains($0.id) }.flatMap { byCatS[$0.id] ?? [] }
             let films = input.movieCats.filter { m.contains($0.id) }.flatMap { byCatM[$0.id] ?? [] }
             var all = newest(mixed(shows, films), keep: input.keep)
-            guard !all.isEmpty else { return nil }
             for i in all.indices.prefix(20) where all[i].added > 0 { all[i].isNew = true }
             for i in all.indices where all[i].isSeries { all[i].elsewhere = copies(of: all[i]) }
             return PlatformData(id: p, titles: all, genres: genreRows(all), top10: top(all), channels: live[p] ?? [])
+        }
+        // Ci sono sempre tutte: le novità ufficiali si vedono anche senza cartelle nelle liste.
+        return PlatformID.allCases.map { p in
+            built.first { $0.id == p } ?? PlatformData(id: p, titles: [], genres: [], top10: [], channels: live[p] ?? [])
         }
     }
 
@@ -474,7 +536,11 @@ enum PlatformBuilder {
             let cat = cats[s.categoryId ?? ""] ?? ""
             if cat.lowercased().contains("replay") { continue }
             let name = channelName(s.name)
-            guard let p = channelRules.first(where: { PText.matches($0.1, name) })?.0, !PText.matches(delayed, name) else { continue }
+            guard let p = (channelRules.first { PText.matches($0.1, name) } ?? rawChannelRules.first { PText.matches($0.1, s.name) })?.0,
+                  !PText.matches(delayed, name) else { continue }
+            if p.onlyItalian, folderLanguage(cat) != 0 || folderLanguage(s.name) != 0 || PText.matches(foreign, name) { continue }
+            // "EVENT 1" è un canale di DAZN solo se sta nella sua cartella.
+            if p == .dazn, name.lowercased().hasPrefix("event"), !PText.matches(daznFolder, cat) { continue }
             let key = PText.key(name).filter { $0.isLetter || $0.isNumber }
             let n = out[p]?.count ?? 0
             out[p, default: [:]][key, default: Box(name: niceNames[key] ?? name, cat: cat, list: [], order: n)].list.append(s)

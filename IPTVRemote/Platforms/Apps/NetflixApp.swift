@@ -74,11 +74,11 @@ private struct Bar: View {
 private func hm(_ m: Int) -> String { m >= 60 ? "\(m / 60)h" + (m % 60 > 0 ? " \(m % 60)m" : "") : "\(m)m" }
 private func code(_ season: Int, _ number: Int) -> String { "S\(season):E\(number)" }
 private func seasonName(_ n: Int) -> String { n == 0 ? "Speciali" : "Stagione \(n)" }
-private func kindName(_ t: PTitle) -> String { t.isSeries ? "Serie" : "Film" }
-private func newLabel(_ t: PTitle) -> String? { t.isNew ? (t.isSeries ? "Nuovi episodi" : "Novità") : nil }
+/// Arrivato da poco nelle liste dell'utente: non è una novità di Netflix.
+private func newLabel(_ t: PTitle) -> String? { t.isNew ? "Nuovo nelle liste" : nil }
 private func about(_ t: PTitle) -> String {
     let g = t.genres.prefix(2).joined(separator: ", ")
-    return PFmt.join([t.year, g.isEmpty ? kindName(t) : g], ", ")
+    return PFmt.join([t.year, g.isEmpty ? t.kindLabel : g], ", ")
 }
 /// Dal voto più alto; un 10 tondo viene quasi sempre da pochissimi voti e va in fondo.
 private func ranked(_ l: [PTitle]) -> [PTitle] {
@@ -262,8 +262,13 @@ private struct PlayRing: View {
     }
 }
 
-/// L'etichetta «TOP 10» sta solo sui primi quattro per voto, come nel prototipo.
-@MainActor private func isTop(_ s: PlatformSession, _ t: PTitle) -> Bool { s.data.ranked && s.data.top10.prefix(4).contains(t) }
+/// L'etichetta «TOP 10» sta solo sui titoli della classifica ufficiale, anche quando sono nelle liste dell'utente.
+@MainActor private func isTop(_ s: PlatformSession, _ t: PTitle) -> Bool {
+    let own = s.own(t)
+    return ["topfilm", "topserie"].contains { id in
+        s.show(id)?.titles.contains { $0.rawID == t.rawID || (own != nil && s.own($0) == own) } ?? false
+    }
+}
 
 private struct Cover: View {
     @ObservedObject var s: PlatformSession
@@ -282,8 +287,20 @@ private struct Cover: View {
                 .clipShape(RoundedRectangle(cornerRadius: 4))
         }
         .buttonStyle(PPress())
-        .accessibilityLabel(PFmt.join([t.name, plain ? nil : newLabel(t)], ", "))
+        .accessibilityLabel(PFmt.join([t.rank.map { "Numero \($0)" }, t.name, t.note, plain ? nil : newLabel(t), t.real?.mine == true ? "nelle tue liste" : nil], ", "))
         .pMenu(t, s)
+    }
+}
+/// Top 10 ufficiale: il posto in grande accanto alla locandina.
+private struct TopCover: View {
+    let s: PlatformSession
+    let t: PTitle
+    let place: Int
+    var body: some View {
+        HStack(alignment: .bottom, spacing: -9) {
+            Text("\(place)").font(.system(size: 92, weight: .heavy)).tracking(-8).foregroundStyle(Look.track).lineLimit(1).fixedSize().accessibilityHidden(true)
+            Cover(s: s, t: t, plain: true)
+        }
     }
 }
 
@@ -355,8 +372,16 @@ private struct PosterLine: View {
     let title: String
     var icon: String?
     let titles: [PTitle]
+    /// Classifica ufficiale: con i numeri.
+    var top = false
     var body: some View {
-        if !titles.isEmpty { Line(title: title, icon: icon) { ForEach(titles) { t in Cover(s: s, t: t) } } }
+        if !titles.isEmpty {
+            Line(title: title, icon: icon) {
+                ForEach(Array(titles.enumerated()), id: \.element.id) { i, t in
+                    if top { TopCover(s: s, t: t, place: t.rank ?? i + 1) } else { Cover(s: s, t: t) }
+                }
+            }
+        }
     }
 }
 private struct PosterGrid: View {
@@ -385,7 +410,8 @@ private struct Item<E: View>: View {
             Button { if let open { open() } else { s.show(t) } } label: {
                 HStack(spacing: 14) {
                     if let num { Text("\(num)").font(.system(size: 20, weight: .bold)).frame(width: 24).padding(.trailing, -4) }
-                    PArt(title: t, shape: .wide, showName: tag == nil, nameFont: .system(size: 12, weight: .bold))
+                    // I titoli ufficiali hanno già la data sull'immagine: il nome sta solo di fianco.
+                    PArt(title: t, shape: .wide, showName: tag == nil && t.real == nil, nameFont: .system(size: 12, weight: .bold))
                         .overlay(alignment: .bottom) { if let tag { RedTag(text: tag) } }
                         .frame(width: artWidth, height: artWidth * 9 / 16).clipShape(RoundedRectangle(cornerRadius: 4))
                     VStack(alignment: .leading, spacing: 3) {
@@ -479,6 +505,12 @@ private struct HomeTab: View {
     @State private var rows = Rows()
     @State private var tint = Color(hex: 0x1c1c1c)
 
+    /// In evidenza: un titolo ufficiale; se non c'è, uno delle liste.
+    private var hero: PTitle? {
+        let l = s.hero.filter { kind.isEmpty || $0.kindLabel == kind }
+        return l.first { $0.poster != nil } ?? l.first ?? rows.hero
+    }
+
     var body: some View {
         Page(s: s, tint: genre == nil ? tint : Color(hex: 0x1c1c1c)) {
             PMark(id: .netflix, size: 27, radius: 6).padding(.trailing, 8)
@@ -488,8 +520,8 @@ private struct HomeTab: View {
             if let genre { category(genre) } else { main }
         }
         .task(id: "\(s.store.version)|\(s.data.titles.count)|\(kind)") { rows = Rows(s.data, kind) }
-        .task(id: rows.hero?.id) {
-            guard let h = rows.hero, let c = await averageColor(h) else { return }
+        .task(id: hero?.id) {
+            guard let h = hero, let c = await averageColor(h) else { return }
             withAnimation(.easeOut(duration: 0.4)) { tint = c }
         }
         .onChange(of: s.scrollTop) { _ in
@@ -534,17 +566,28 @@ private struct HomeTab: View {
     @ViewBuilder private var main: some View {
         let res = s.resumes.filter { kind.isEmpty || $0.title.isSeries == (kind == "Serie") }
         let started = Set(res.map { $0.id })
-        if let h = rows.hero { Hero(s: s, t: h, resume: started.contains(h.id)) }
+        if let h = hero { Hero(s: s, t: h, resume: started.contains(s.own(h)?.id ?? h.id)) }
         if !res.isEmpty { Line(title: "Continua a guardare") { ForEach(res) { r in ResumeCard(s: s, r: r) } } }
+        official(rest: false)
         if let first = res.first(where: { !$0.title.genres.isEmpty }) { Because(s: s, t: first.title) }
-        PosterLine(s: s, title: "Pensiamo che ti piaceranno", icon: "netflix-love", titles: Array(rows.love.filter { !started.contains($0.id) }.prefix(12)))
-        PosterLine(s: s, title: "Novità su Netflix", titles: rows.fresh)
+        PosterLine(s: s, title: "Potrebbero piacerti, dalle tue liste", icon: "netflix-love", titles: Array(rows.love.filter { !started.contains($0.id) }.prefix(12)))
+        PosterLine(s: s, title: "Ultimi arrivi nelle tue liste", titles: rows.fresh)
         if kind.isEmpty, s.data.genres.isEmpty { PosterLine(s: s, title: "Serie", titles: Array(s.data.series.prefix(20))) }
         ForEach(rows.genres) { g in PosterLine(s: s, title: g.name, titles: Array(g.titles.prefix(20))) }
-        PosterLine(s: s, title: s.data.ranked ? "I voti più alti" : "In evidenza", titles: rows.top)
+        PosterLine(s: s, title: s.data.ranked ? "I più votati nelle tue liste" : "In evidenza nelle tue liste", titles: rows.top)
+        official(rest: true)
+        // L'elenco completo è lungo: sta per ultimo.
         if !rows.all.isEmpty {
             RowTitle(title: kind == "Film" ? "Tutti i film" : "Tutte le serie")
             PosterGrid(s: s, titles: rows.all)
+        }
+    }
+    private func official(rest: Bool) -> some View {
+        // Con il filtro Serie o Film restano i titoli di quel tipo; una fila rimasta vuota non si mostra.
+        func only(_ x: RealShow) -> [PTitle] { kind.isEmpty ? x.titles : x.titles.filter { $0.kindLabel == kind } }
+        let skip = Set(s.shows.filter { !$0.titles.isEmpty && only($0).isEmpty }.map { $0.id })
+        return PRealRows(s: s, part: rest ? .rest : .first, inset: 10, titleFont: .system(size: 18, weight: .bold), skip: skip) { x in
+            PosterLine(s: s, title: x.title, titles: only(x), top: x.ranked)
         }
     }
 }
@@ -570,15 +613,18 @@ private struct Hero: View {
                 .buttonStyle(.plain).accessibilityLabel(t.name).pMenu(t, s)
             VStack(spacing: 14) {
                 VStack(spacing: 12) {
+                    if let w = t.real?.says, !w.isEmpty { Text(w).font(.system(size: 14, weight: .semibold)).multilineTextAlignment(.center) }
                     Text(t.name).font(.system(size: 34, weight: .heavy)).multilineTextAlignment(.center).lineLimit(2).minimumScaleFactor(0.6)
                         .shadow(color: .black.opacity(0.6), radius: 5).accessibilityHidden(true)
                     genres
                 }
                 .allowsHitTesting(false)
                 HStack(spacing: 9) {
-                    Button { s.play(t) } label: { Wide(text: resume ? "Riprendi" : "Riproduci", icon: "play", white: true, radius: 22) }
-                    Button { s.toggleList(t) } label: { list }
-                        .accessibilityAddTraits(s.inList(t) ? .isSelected : [])
+                    Button { s.play(t) } label: { Wide(text: s.playLabel(t, resume ? "Riprendi" : "Riproduci"), icon: "play", white: true, radius: 22) }
+                    if !s.outside(t) {
+                        Button { s.toggleList(t) } label: { list }
+                            .accessibilityAddTraits(s.inList(t) ? .isSelected : [])
+                    }
                 }
                 .buttonStyle(PPress())
             }
@@ -590,6 +636,7 @@ private struct Hero: View {
         .frame(width: w, height: w / 0.7).clipShape(RoundedRectangle(cornerRadius: 11))
         .overlay { RoundedRectangle(cornerRadius: 11).strokeBorder(.white.opacity(0.24), lineWidth: 1).allowsHitTesting(false) }
         .frame(maxWidth: .infinity).padding(.top, 20)
+        .task(id: t.id) { if let r = t.real, !r.ready { RealNews.shared.fill(r.platform, r.key) } }
     }
     private var shade: some View {
         LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .black.opacity(0.62), location: 0.52), .init(color: .black.opacity(0.82), location: 1)],
@@ -601,12 +648,11 @@ private struct Hero: View {
             .background(Color(hex: 0x6e7070, 0.62), in: Capsule())
     }
     private var genres: some View {
-        let l: [String] = t.genres.isEmpty ? [t.year].compactMap { $0 } : Array(t.genres.prefix(2))
+        let l = ([t.kindLabel] + (t.genres.isEmpty ? [t.year ?? ""] : Array(t.genres.prefix(2)))).filter { !$0.isEmpty }
         return HStack(spacing: 7) {
-            Text(kindName(t)).fontWeight(.bold)
-            ForEach(l, id: \.self) { g in
-                Text("•").foregroundStyle(Color(hex: 0xc4c4c4))
-                Text(g).lineLimit(1)
+            ForEach(Array(l.enumerated()), id: \.offset) { i, g in
+                if i > 0 { Text("•").foregroundStyle(Color(hex: 0xc4c4c4)) }
+                Text(g).fontWeight(g == t.kindLabel ? .bold : .regular).lineLimit(1)
             }
         }
         .font(.system(size: 14))
@@ -619,26 +665,41 @@ private struct NewsTab: View {
     @ObservedObject var s: PlatformSession
     var body: some View {
         let series = Array(s.data.series.prefix(10))
+        let official = ["nov", "topfilm", "topserie", "usc"].compactMap { s.show($0) }.filter { !$0.titles.isEmpty }
         ScrollViewReader { r in
             Page(s: s) { HeadTitle(text: "Novità") } content: {
                 Chips {
-                    Chip(first: true, action: { jump(r, "a") }) { Text("Aggiunti di recente") }
-                    if !series.isEmpty { Chip(action: { jump(r, "b") }) { Text("Nuovi episodi") } }
-                    Chip(action: { jump(r, "c") }) { Text(s.data.ranked ? "Top 10" : "In evidenza") }
+                    ForEach(official) { x in Chip(first: x.id == official.first?.id, action: { jump(r, x.id) }) { Text(x.title) } }
+                    Chip(first: official.isEmpty, action: { jump(r, "liste") }) { Text("Nelle tue liste") }
                 }
-                mark("a")
-                PosterLine(s: s, title: "Aggiunti di recente", titles: s.data.recent)
+                PRealRows(s: s, inset: 10, titleFont: .system(size: 18, weight: .bold)) { x in
+                    VStack(alignment: .leading, spacing: 0) {
+                        mark(x.id)
+                        if x.ranked { chart(x) } else { PosterLine(s: s, title: x.title, titles: x.titles) }
+                    }
+                }
+                mark("liste")
+                PosterLine(s: s, title: "Ultimi arrivi nelle tue liste", titles: s.data.recent)
                 if !series.isEmpty {
-                    mark("b")
-                    RowTitle(title: "Nuovi episodi")
+                    RowTitle(title: "Ultime serie nelle tue liste")
                     ForEach(series) { t in Item(s: s, t: t, note: about(t), plain: true) { PlayRing(label: "Riproduci \(t.name)") { s.play(t) } } }
                 }
-                mark("c")
-                RowTitle(title: s.data.ranked ? "Top 10 per voto" : "In evidenza")
-                ForEach(Array(s.data.top10.enumerated()), id: \.element.id) { i, t in
-                    Item(s: s, t: t, num: i + 1, note: PFmt.join([kindName(t), PFmt.rating(t.rating).map { "voto \($0)" }], ", "), plain: true) {
+                RowTitle(title: s.data.ranked ? "I più votati nelle tue liste" : "In evidenza nelle tue liste")
+                ForEach(s.data.top10) { t in
+                    Item(s: s, t: t, note: PFmt.join([t.kindLabel, PFmt.rating(t.rating).map { "voto \($0)" }], ", "), plain: true) {
                         PlayRing(label: "Riproduci \(t.name)") { s.play(t) }
                     }
+                }
+            }
+        }
+    }
+    /// Classifica ufficiale, un titolo per riga con il suo posto.
+    private func chart(_ x: RealShow) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            RowTitle(title: x.title)
+            ForEach(Array(x.titles.enumerated()), id: \.element.id) { i, t in
+                Item(s: s, t: t, num: t.rank ?? i + 1, note: about(t), plain: true) {
+                    if !s.outside(t) { PlayRing(label: "Riproduci \(t.name)") { s.play(t) } }
                 }
             }
         }
@@ -660,7 +721,7 @@ private struct FindTab: View {
         Page(s: s) { HeadTitle(text: "Cerca") } content: {
             field
             if PText.key(q).trimmingCharacters(in: .whitespaces).isEmpty {
-                RowTitle(title: s.data.movies.isEmpty ? "Serie consigliate" : "Serie e film consigliati")
+                RowTitle(title: s.data.ranked ? "I più votati nelle tue liste" : "Dalle tue liste")
                 ForEach(s.data.top10) { t in Item(s: s, t: t) { PlayRing(label: "Riproduci \(t.name)") { s.play(t) } } }
             } else { results }
         }
@@ -692,11 +753,18 @@ private struct FindTab: View {
         .animation(.easeOut(duration: 0.2), value: focus)
     }
     @ViewBuilder private var results: some View {
-        let hit = s.data.search(q)
-        if hit.isEmpty { PEmpty(title: "Nessun risultato", text: "Prova con una parola sola, il nome di un attore o un genere.") } else {
+        let hit = s.data.search(q), other = official(hit)
+        if hit.isEmpty && other.isEmpty { PEmpty(title: "Nessun risultato", text: "Prova con una parola sola, il nome di un attore o un genere.") } else {
             PosterLine(s: s, title: "Risultati principali", titles: hit)
+            PosterLine(s: s, title: "Altri titoli di Netflix", titles: other)
             ForEach(more(hit)) { g in PosterLine(s: s, title: g.name, titles: g.titles) }
         }
+    }
+    /// Titoli ufficiali che non sono già fra i risultati, una volta sola.
+    private func official(_ hit: [PTitle]) -> [PTitle] {
+        let words = PText.key(q).split(separator: " ").map(String.init)
+        var seen = Set(hit.map { $0.id })
+        return s.shows.flatMap { $0.titles }.filter { t in words.allSatisfy { t.searchKey.contains($0) } && seen.insert(s.own(t)?.id ?? PTitle.bare(t.id)).inserted }
     }
     /// File dei generi dei primi risultati, senza ripetere i titoli già trovati.
     private func more(_ hit: [PTitle]) -> [PGenre] {
@@ -1127,7 +1195,7 @@ private struct TitlePage: View {
         Text("Netflix").font(.system(size: 14, weight: .bold)).foregroundStyle(Color(hex: 0xf5303a))
         Text(t.name).font(.system(size: 22, weight: .bold)).padding(.top, 2).accessibilityAddTraits(.isHeader)
         meta
-        if t.isNew { Text(t.isSeries ? "Nuovi episodi disponibili" : "Aggiunto di recente").font(.system(size: 15.5, weight: .semibold)).padding(.bottom, 9) }
+        if t.isNew { Text("Fra gli ultimi arrivi nelle tue liste").font(.system(size: 15.5, weight: .semibold)).padding(.bottom, 9) }
         Button { s.play(t) } label: { Wide(text: r == nil ? "Riproduci" : "Riprendi", icon: "play", white: true) }.buttonStyle(PPress(scale: 0.98))
         downloadButton(e).padding(.top, 9)
         if let r { left(r, e) }

@@ -205,49 +205,87 @@ window.Novita = function (T) {
 
   // ---------- fonte con licenza: Streaming Availability (Movie of the Night) ----------
   var SA = 'https://api.movieofthenight.com/v4', SA_GEN = { action: 'Azione', adventure: 'Avventura', animation: 'Animazione', comedy: 'Commedia', crime: 'Crime', documentary: 'Documentario', drama: 'Dramma', family: 'Famiglia', fantasy: 'Fantasy', history: 'Storia', horror: 'Horror', music: 'Musica', mystery: 'Mistero', news: 'Notizie', reality: 'Reality', romance: 'Romantico', scifi: 'Fantascienza', talk: 'Talk show', thriller: 'Thriller', war: 'Guerra', western: 'Western' };
-  var MAX = 480; // il piano gratuito dà 1000 richieste al mese, e la stessa chiave serve anche al telefono: la TV ne usa meno di metà
+  var MAX = 390; // il piano gratuito dà 1000 richieste al mese, e la stessa chiave serve a TV, telefono e prove sul computer
   function keyOf(k) { return S.get('key.' + k, ''); }
-  function saUse() { var m = dIt(Date.now()).slice(0, 7), u = S.get('saUse', {}); return u && u.m === m ? u : { m: m, n: 0 }; }
+  function saUse() { var m = dIt(Date.now()).slice(0, 7), u = S.get('saUse', {}); if (!u || u.m !== m) u = { m: m, n: 0 }; if (u.g !== dIt(Date.now())) { u.g = dIt(Date.now()); u.k = 0; } return u; }
+  /** Le richieste gratuite devono bastare per tutto il mese: ogni giorno si può usare ciò che resta, diviso i giorni che mancano. */
+  function saRoom() { var u = saUse(), d = u.g.split('-').map(Number), left = new Date(Date.UTC(d[0], d[1], 0)).getUTCDate() - d[2] + 1; return u.k < (MAX - u.n + u.k) / left; }
   async function saGet(path, key) {
-    var u = saUse(); if (u.n >= MAX) throw new Error('richieste gratuite del mese finite per ' + (T.place || 'questa TV')); u.n++; S.set('saUse', u);
+    var u = saUse(); if (u.n >= MAX) throw new Error('richieste gratuite del mese finite per ' + (T.place || 'questa TV')); u.n++; u.k++; S.set('saUse', u);
     return json(await srcGet(SA + path, { key: key || keyOf('sa') }));
   }
+  /** Dove si guarda un titolo in Italia su questo catalogo («prime.subscription» = Prime Video, solo con l'abbonamento). */
+  function saHere(x, id) { var z = id.split('.'); return (((x || {}).streamingOptions || {}).it || []).filter(function (o) { return (o.service || {}).id === z[0] && (!z[1] || o.type === z[1]); }); }
+  function saSince(l, at) { return l.reduce(function (m, o) { return o.availableSince && o.availableSince < m ? o.availableSince : m; }, at); }
   function saItem(x, c) {
     c = c || {}; var im = (x.imageSet || {}).verticalPoster || {}, serie = x.showType === 'series';
-    return { t: txt(x.title), d: c.timestamp ? dIt(c.timestamp * 1000) : '', k: serie ? 'serie' : 'film', s: c.season ? 'Stagione ' + c.season + (c.episode ? ', episodio ' + c.episode : '') : '', img: im.w360 || im.w240 || '', y: x.releaseYear || x.firstAirYear || '', g: (x.genres || []).map(function (g) { return SA_GEN[g.id] || ''; }).filter(Boolean).slice(0, 3),
+    return { t: txt(x.title), ot: txt(x.originalTitle), d: c.timestamp ? dIt(c.timestamp * 1000) : '', k: serie ? 'serie' : 'film', s: c.season ? 'Stagione ' + c.season + (c.episode ? ', episodio ' + c.episode : '') : '', img: im.w360 || im.w240 || '', y: x.releaseYear || x.firstAirYear || '', g: (x.genres || []).map(function (g) { return SA_GEN[g.id] || ''; }).filter(Boolean).slice(0, 3),
       dur: serie ? 0 : num(x.runtime), ns: serie ? num(x.seasonCount) : 0, cast: (x.cast || []).slice(0, 5).join(', '), url: c.link || '', tm: txt(x.tmdbId) };
   }
   function saSrc(s) {
-    return { n: 'Streaming Availability di Movie of the Night, con licenza', url: 'https://www.movieofthenight.com/about/api', ttl: 24, note: '',
+    return { n: 'Streaming Availability di Movie of the Night, con licenza', nota: { nov: 'il giorno è quello in cui la fonte ha visto il titolo' }, url: 'https://www.movieofthenight.com/about/api', ttl: 24, note: '',
       get: async function (old) {
         var o = s.fonti.sa, r = {};
-        async function q(type, item, max) { // 25 voci per richiesta; max = quante richieste al massimo
-          var l = [], cur = '', n = 0;
+        if (old.v !== 3) old = {}; r.v = 3; var when = copy({}, old.t), now = Date.now();
+        function due(k, days) { if (when[k] && now - when[k] < days * DAY - 4 * 36e5) return false; when[k] = now; return true; } // le novità ogni giorno, le classifiche ogni due, uscite e scadenze ogni tre
+        r.t = when; // gli elenchi letti prima della 1.9.0 contenevano titoli già presenti da mesi: si rileggono
+        async function q(type, item, max, until) { // 25 voci per richiesta; max = quante richieste al massimo; until = ci si ferma ai cambiamenti più vecchi
+          var l = [], cur = '', n = 0, low = Infinity;
           do {
             var d = await saGet('/changes?country=it&catalogs=' + o.id + '&change_type=' + type + '&item_type=' + item + '&order_direction=' + (type === 'new' ? 'desc' : 'asc') + '&output_language=en' + (cur ? '&cursor=' + encodeURIComponent(cur) : ''));
-            d.changes.forEach(function (c) { if (c.timestamp && d.shows[c.showId]) l.push(copy(saItem(d.shows[c.showId], c), { id: c.showId })); });
-            cur = (d.hasMore && d.nextCursor) || '';
+            d.changes.forEach(function (c) {
+              var x = d.shows[c.showId], at = c.timestamp, se = item === 'season' && ((x || {}).seasons || [])[c.season - 1], z; if (!at || !x) return; low = Math.min(low, at);
+              if (type === 'new') { // la fonte segnala come nuovi anche titoli che c'erano già, o che nel frattempo sono spariti: vale «disponibile dal»
+                z = saHere(x, o.id); if (!z.length) return;
+                if (item === 'show') at = saSince(z, at); else {
+                  if (se) at = saSince(saHere(se, o.id), at);
+                  var ye = num((se || {}).lastAirYear || (se || {}).firstAirYear || x.lastAirYear); if (ye && ye < num(dIt(Date.now()).slice(0, 4)) - 1) return; // stagioni di anni fa di una serie che c'era già: non sono novità
+                }
+              }
+              l.push(copy(saItem(x, copy(c, { timestamp: at })), { id: c.showId, c: c.timestamp, sa: type === 'new' ? 1 : 0 }));
+            });
+            cur = (d.hasMore && d.nextCursor) || ''; if (until && low < until) cur = '';
           } while (cur && ++n < (max || 1));
-          if (cur) (r.part = r.part || {})[type] = 1;
+          if (cur) (r.part = r.part || {})[type] = dIt(low * 1000);
           return l;
         }
-        async function both(type, max) { // se arriva tutta la serie non serve anche la stagione; di più stagioni vale l'ultima
-          var a = await q(type, 'show', max), had = {}, b = {}; a.forEach(function (x) { had[x.id] = 1; });
-          (await q(type, 'season')).forEach(function (x) { var z = b[x.id]; if (!had[x.id] && (!z || num(x.s.slice(9)) > num(z.s.slice(9)))) b[x.id] = x; });
+        async function both(type, max, until) { // se arriva tutta la serie non serve anche la stagione; di più stagioni vale l'ultima
+          var a = await q(type, 'show', max, until), had = {}, b = {}; a.forEach(function (x) { had[x.id] = 1; });
+          (await q(type, 'season', max, until)).forEach(function (x) { var z = b[x.id]; if (!had[x.id] && (!z || num(x.s.slice(9)) > num(z.s.slice(9)))) b[x.id] = x; });
           return a.concat(Object.keys(b).map(function (k) { return b[k]; }));
         }
         async function topOf(k) { return (await saGet('/shows/top?country=it&service=' + o.id.split('.')[0] + '&show_type=' + k + '&output_language=en')).slice(0, 10).map(function (x, i) { return copy(saItem(x), { n: i + 1 }); }); }
         if (o.arrivi) {
-          var t = dIt(Date.now()), a = await both('new', old.at ? 1 : 3), up = o.uscite ? (await both('upcoming')).map(function (x) { return copy(x, { u: 1 }); }) : [], had = {}, cut = r.part && r.part.new ? a.reduce(function (m, x) { return x.d < m ? x.d : m; }, t) : ''; a.concat(up).forEach(function (x) { had[nwKey(x)] = 1; });
-          r.l = a.concat(up, keep(old, function (x) { return x.d <= t && (!(x.u || x.d > dIt(old.at)) || x.d <= cut) && !had[nwKey(x)]; })); // un annuncio resta solo se la fonte lo conferma, o se l'elenco letto non arriva a quel giorno
+          var t = dIt(Date.now()), a = await both('new', old.at ? 3 : 4, old.at ? old.at / 1000 - 86400 : Date.now() / 1000 - 31 * 86400), ask = o.uscite && due('up', 3), up = ask ? (await both('upcoming')).map(function (x) { return copy(x, { u: 1 }); }) : [], had = {}, cut = r.part && r.part.new || ''; a.concat(up).forEach(function (x) { had[nwKey(x)] = 1; });
+          r.l = a.concat(up, keep(old, function (x) { return (x.d <= t || o.uscite && !ask) && (!(x.u || x.d > dIt(old.at)) || x.d <= cut || o.uscite && !ask) && !had[nwKey(x)]; })); // un annuncio resta solo se la fonte lo conferma, o se l'elenco letto non arriva a quel giorno
         }
-        if (o.episodi) { // un titolo una volta sola, con l'episodio più recente
-          var wk = dAdd(dIt(Date.now()), -7), eh = {}; r.eps = (await q('new', 'episode')).filter(function (x) { if (x.d < wk || eh[x.id]) return false; return (eh[x.id] = true); });
+        if (o.episodi) { // un titolo una volta sola; una serie appena arrivata per intero sta già tra le novità
+          var wk = dAdd(dIt(Date.now()), -7), eh = {}, neu = {}; (a || []).forEach(function (x) { if (!x.s) neu[x.id] = x.c; });
+          (await q('new', 'episode', 3, Date.now() / 1000 - 7 * 86400)).forEach(function (x) {
+            var z = eh[x.id], e = x.s.match(/\d+/g) || []; if (x.d < wk || Math.abs(x.c - neu[x.id]) < 86400) return;
+            if (!z) eh[x.id] = z = { x: x, st: e[0], n: 0, hi: 0 }; if (z.st !== e[0]) return;
+            z.n++; z.hi = Math.max(z.hi, num(e[1]));
+          });
+          r.eps = Object.keys(eh).map(function (k) { var z = eh[k]; return copy(z.x, { s: 'Stagione ' + z.st + (z.n > 1 ? ', ' + z.n + ' episodi nuovi' : z.hi ? ', episodio ' + z.hi : '') }); });
         }
-        r.exp = (await q('expiring', 'show')).map(function (x) { return copy(x, { e: 1 }); });
-        if (o.top) { r.film = await topOf('movie'); r.serie = await topOf('series'); r.per = 'Classifica di ' + s.nome + ' in Italia, letta ' + art('il', dIt(Date.now()), dText(dIt(Date.now()), 1)); }
+        r.exp = due('exp', 3) ? (await q('expiring', 'show')).map(function (x) { return copy(x, { e: 1 }); }) : old.exp || [];
+        if (o.top && !due('top', 2)) { r.film = old.film; r.serie = old.serie; r.per = old.per; }
+        else if (o.top) { r.film = await topOf('movie'); r.serie = await topOf('series'); r.per = 'Classifica di ' + s.nome + ' in Italia, letta ' + art('il', dIt(Date.now()), dText(dIt(Date.now()), 1)); }
+        if (keyOf('tm')) await confirm(s, (r.l || []).concat(r.eps || [], r.film || [], r.serie || []));
         return r;
       } };
+  }
+  /** Nome italiano, e seconda opinione sugli arrivi: se per un titolo di catalogo JustWatch conosce altre piattaforme italiane ma non questa, le due fonti si contraddicono e il titolo non si mostra. Si richiede ogni giorno. */
+  async function confirm(s, l) {
+    var names = (s.fonti.tmdb || []).map(function (n) { return plain(n).trim(); }), day = dIt(Date.now()), rec = num(day.slice(0, 4)) - 1, bad = 0;
+    await lanes(l.filter(function (x) { return /^(movie|tv)\/\d+$/.test(x.tm || '') && x.ck !== day && (x.ck == null || x.no); }), async function (x) {
+      if (bad > 5) return; // TMDB non risponde: si riprova domani
+      try {
+        var d = await tmGet('/' + x.tm, { append_to_response: 'watch/providers' }), o = ((d['watch/providers'] || {}).results || {}).IT || {}, t = d.title || d.name || '', w = [].concat(o.flatrate || [], o.free || [], o.ads || []).map(function (z) { return plain(z.provider_name).trim(); });
+        if (t && !(t === (d.original_title || d.original_name) && !/^(it|en)$/.test(d.original_language || ''))) x.it = t;
+        x.ck = day; x.no = x.sa && !x.s && names.length && w.length && num(x.y) < rec && !w.some(function (n) { return names.some(function (m) { return n.indexOf(m) === 0; }); }) ? 1 : 0;
+      } catch (e) { bad++; }
+    });
   }
 
   // ---------- catalogo italiano: TMDB, con la disponibilità di JustWatch ----------
@@ -279,7 +317,7 @@ window.Novita = function (T) {
         // Raccolte (serie HBO, film Warner…): il codice di una rete vale solo se TMDB conferma il nome, le case si cercano per nome esatto. Senza conferma la fila non c'è.
         async function who(z) {
           var ok = [], i, d;
-          for (i in z.reti || {}) { d = await tmGet('/network/' + z.reti[i], {}); if (plain(d.name) === plain(i)) ok.push(z.reti[i]); }
+          if (z.reti) ok = await nets(z.reti);
           for (i = 0; i < (z.case || []).length; i++) { d = await tmGet('/search/company', { query: z.case[i] }); ok = ok.concat((d.results || []).filter(function (x) { return plain(x.name) === plain(z.case[i]); }).map(function (x) { return x.id; })); }
           return ok.length ? (z.reti ? { with_networks: ok.join('|') } : { with_companies: ok.join('|') }) : null;
         }
@@ -306,6 +344,37 @@ window.Novita = function (T) {
         return r;
       } };
   }
+  /** Date di uscita su TMDB: i film con il giorno italiano e il nome della piattaforma accanto, e le serie prodotte dalla piattaforma con il prossimo episodio. */
+  async function tmFilms() { // un elenco solo per tutte le piattaforme, una volta al giorno
+    var o = S.get('tmFilms', null), t = dIt(Date.now()), l = [], out = [], i = 1, d; if (o && Date.now() - o.at < 20 * 36e5) return o.l;
+    do { d = await tmGet('/discover/movie', { region: 'IT', with_release_type: 4, 'release_date.gte': dAdd(t, -30), 'release_date.lte': dAdd(t, 60), include_adult: 'false', sort_by: 'popularity.desc', page: i }); l = l.concat(d.results); } while (++i <= Math.min(5, d.total_pages));
+    await lanes(l, async function (x) {
+      var r = ((await tmGet('/movie/' + x.id + '/release_dates', {})).results || []).filter(function (z) { return z.iso_3166_1 === 'IT'; })[0];
+      ((r || {}).release_dates || []).forEach(function (z) { if (z.type === 4 && z.note) out.push({ t: x.title, d: z.release_date.slice(0, 10), nota: z.note, y: String(x.release_date || '').slice(0, 4), img: x.poster_path ? TMI + x.poster_path : '', bd: x.backdrop_path || '', tm: 'movie/' + x.id }); });
+    });
+    S.set('tmFilms', { at: Date.now(), l: out }); return out;
+  }
+  async function lanes(l, f) { var i = 0, run = async function () { while (i < l.length) { while (document.body.classList.contains('playing')) await wait(5000); await f(l[i++]); } }; // durante la visione si ferma
+    await Promise.all([run(), run(), run(), run()]); }
+  async function nets(o) { // il codice di una rete vale solo se TMDB conferma il nome
+    var ok = [], i, l, j; for (i in o) for (l = [].concat(o[i]), j = 0; j < l.length; j++) if (plain((await tmGet('/network/' + l[j], {})).name) === plain(i)) ok.push(l[j]);
+    return ok;
+  }
+  function tmuSrc(s) {
+    return { n: 'TMDB', nota: { usc: '«prima TV» è la data nel paese d’origine' }, url: 'https://www.themoviedb.org/', ttl: 20, note: '',
+      get: async function () {
+        var t = dIt(Date.now()), me = plain(s.nome).trim(), L = await tmLists(), out = [], ok = [], l = [], i, d;
+        (await tmFilms()).forEach(function (x) { if (plain(x.nota).trim() === me) out.push(copy(x, { k: 'film', s: '', g: [] })); });
+        ok = await nets(s.fonti.reti || {});
+        if (ok.length) for (i = 1; i < 4; i++) { d = await tmGet('/discover/tv', { with_networks: ok.join('|'), 'air_date.gte': t, 'air_date.lte': dAdd(t, 60), include_adult: 'false', sort_by: 'popularity.desc', page: i }); l = l.concat(d.results); if (i >= d.total_pages) break; }
+        l = l.filter(function (x) { return x.poster_path && /[a-z]/i.test(x.name) && (x.overview || /^(it|en)$/.test(x.original_language)); }); // fuori le serie estere che non hanno una scheda in italiano
+        await lanes(l, async function (x) {
+          var e = (await tmGet('/tv/' + x.id, {})).next_episode_to_air; if (!e || !e.air_date || !e.season_number) return;
+          out.push({ t: x.name, d: e.air_date, or: 1, k: 'serie', s: e.episode_number > 1 ? 'Stagione ' + e.season_number + ', episodio ' + e.episode_number : e.season_number > 1 ? 'Stagione ' + e.season_number : '', y: String(x.first_air_date || '').slice(0, 4), g: (x.genre_ids || []).map(function (g) { return L.g[g]; }).filter(Boolean).slice(0, 3), img: TMI + x.poster_path, bd: x.backdrop_path || '', tm: 'tv/' + x.id, pl: x.popularity });
+        });
+        out.sort(function (a, b) { return (b.pl || 0) - (a.pl || 0); }); return { l: out };
+      } };
+  }
   function uniq2(l) { var o = {}; return l.filter(function (x) { if (!x || o[x]) return false; return (o[x] = true); }); }
 
   // ---------- archivio sulla TV ----------
@@ -313,9 +382,9 @@ window.Novita = function (T) {
   var NWD = {}, jobs = {}, drawT = null, was = S.get('news', null);
   if (was) { Object.keys(was).forEach(function (k) { S.set('n:' + k, was[k]); }); S.set('news', null); } // archivio della 1.8.0
   function box(id) { return NWD[id] || (NWD[id] = S.get('n:' + id, null) || {}); }
-  function srcDef(s, key) { return key === 'sa' ? saSrc(s) : key === 'cat' ? catSrc(s) : SRC[key]; }
-  function srcId(s, key) { return key === 'sa' || key === 'cat' ? key + ':' + s.id : key; }
-  function srcOn(key) { return key === 'sa' ? !!keyOf('sa') : key === 'cat' ? !!keyOf('tm') : true; }
+  function srcDef(s, key) { return key === 'sa' ? saSrc(s) : key === 'cat' ? catSrc(s) : key === 'tmu' ? tmuSrc(s) : SRC[key]; }
+  function srcId(s, key) { return key === 'sa' || key === 'cat' || key === 'tmu' ? key + ':' + s.id : key; }
+  function srcOn(key) { return key === 'sa' ? !!keyOf('sa') : key === 'cat' || key === 'tmu' ? !!keyOf('tm') : true; }
   function dataOf(s, k) { return box(srcId(s, k)); }
   function srcsOf(s) { var f = s.fonti; return uniq(concat([f.arrivi || [], f.classifica || [], f.scadenza || [], f.tmdb ? ['cat'] : [], f.eventi || []])); }
   function svcOf(id) { return SVC.filter(function (s) { return s.id === id; })[0]; }
@@ -331,8 +400,8 @@ window.Novita = function (T) {
   /** Aggiorna le fonti di un servizio se sono vecchie, o tutte subito con force. */
   function newsLoad(s, force) {
     srcsOf(s).filter(srcOn).forEach(function (k) {
-      var o = dataOf(s, k), f = srcDef(s, k), now = Date.now(); if (!force && (!o.err && now - (o.at || 0) < f.ttl * 36e5 || now - (o.tried || 0) < 6e5)) return;
-      if (k === 'sa' && !force && o.at && saUse().n > MAX / 30 * +dIt(now).slice(8)) return; // le richieste gratuite devono bastare per tutto il mese
+      var o = dataOf(s, k), f = srcDef(s, k), now = Date.now(); if (!force && (k !== 'sa' || !o.at || o.v === 3) && (!o.err && now - (o.at || 0) < f.ttl * 36e5 || now - (o.tried || 0) < 6e5)) return;
+      if (k === 'sa' && !force && o.at && o.v === 3 && !saRoom()) return;
       srcLoad(s, k);
     });
   }
@@ -341,24 +410,30 @@ window.Novita = function (T) {
   function nwKey(x) { return plain(x.t).replace(/[^a-z0-9]+/g, ' ').trim() + '|' + (String(x.s || '').match(/\d+/) || [''])[0].replace(/^1$/, ''); }
   /** Titoli di una sezione: unisce le fonti, toglie i doppioni, tiene solo i giorni giusti. */
   function newsList(s, what) {
-    var t = dIt(Date.now()), had = {}, l = [], exp = what === 'exp';
+    var t = dIt(Date.now()), had = {}, l = [], exp = what === 'exp', used = {};
     (s.fonti[exp ? 'scadenza' : 'arrivi'] || []).filter(srcOn).forEach(function (k) {
       var at = dataOf(s, k).at ? dIt(dataOf(s, k).at) : '';
       (dataOf(s, k)[exp ? 'exp' : 'l'] || []).forEach(function (x) {
-        var ok = what === 'nov' ? x.d <= t && x.d >= dAdd(t, -30) : what === 'usc' ? x.d > t && x.d <= dAdd(t, 60) : x.d >= t, q = nwKey(x);
-        if (ok && !had[q]) { had[q] = 1; l.push(what === 'nov' && x.d > at ? copy(x, { u: 1 }) : x); }
+        var ok = what === 'nov' ? !x.or && x.d <= t && x.d >= dAdd(t, -30) : what === 'usc' ? x.d > t && x.d <= dAdd(t, 60) : x.d >= t; if (!ok || x.no) return;
+        // lo stesso titolo può arrivare da due fonti con nomi diversi: si riconosce dal codice TMDB, dal numero di Netflix o da uno dei suoi nomi
+        var c = x.tm || '', se = nwKey(x).split('|')[1], nf = (String(x.url || '').match(/netflix\.com\/(?:[a-z-]+\/)?title\/(\d+)/) || [])[1], ids = uniq([x.t, x.it, x.ot].filter(Boolean).map(function (n) { return nwKey({ t: n, s: x.s }); }).concat(c ? [c + '|' + se] : [], nf ? ['nf' + nf + '|' + se] : []));
+        var z = ids.map(function (q) { return had[q]; }).filter(function (z) { return z && !(c && z.c && c !== z.c); })[0];
+        if (z) { if (z.x.sa && k === 'tmu' && !x.or && x.d < z.x.d) z.x = l[z.i] = copy(z.x, { d: x.d, sa: 0 }); } // il giorno italiano di TMDB è più preciso di quello in cui la fonte ha visto il titolo
+        else { z = { x: what === 'nov' && x.d > at ? copy(x, { u: 1 }) : x, i: l.length, c: c }; l.push(z.x); used[k] = 1; }
+        ids.forEach(function (q) { had[q] = had[q] || z; }); if (c && !z.c) z.c = c;
       });
     });
-    return l.map(function (x, i) { return [x, i]; }).sort(function (a, b) { // a pari giorno resta l'ordine della fonte (i vecchi Chromium lo mescolano)
+    l = l.map(function (x, i) { return [x, i]; }).sort(function (a, b) { // a pari giorno resta l'ordine della fonte (i vecchi Chromium lo mescolano)
       var p = a[0].d, q = b[0].d; return p === q ? a[1] - b[1] : (p < q) === (what === 'nov') ? 1 : -1;
     }).map(function (x) { return x[0]; });
+    l.from = Object.keys(used); return l;
   }
   function nwPic(x) { return x.img || (tmOf(x) || {}).img || ''; }
   function fitPic(u, w) { return String(u || '').replace(/^(https:\/\/images-\d+\.rakuten\.tv\/.+)\.(jpe?g)$/i, '$1-width' + w + '-quality80.$2'); } // Rakuten dà immagini fino a 4K: alla TV serve la copia piccola
   /** Da dove viene una fila e quando è stata letta: una riga corta accanto al titolo. */
-  function srcLine(s, keys) {
+  function srcLine(s, keys, det) {
     return keys.filter(function (k) { return srcOn(k) && dataOf(s, k).at; }).map(function (k) {
-      var o = dataOf(s, k); return srcDef(s, k).n + (o.err ? ': ora non si legge (' + o.err + '), dati di ' : ', letto ') + whenT(o.at);
+      var o = dataOf(s, k), f = srcDef(s, k); return f.n + ((f.nota || {})[det] ? ' (' + f.nota[det] + ')' : '') + (o.err ? ': ora non si legge (' + o.err + '), dati di ' : ', letto ') + whenT((o.t || {})[{ usc: 'up', top: 'top', exp: 'exp' }[det]] || o.at);
     }).join('. ');
   }
   /** Quando non c'è niente: il motivo vero. */
@@ -379,19 +454,19 @@ window.Novita = function (T) {
   function sections(s) {
     if (s.fonti.eventi) return events(s);
     var F = s.fonti, arr = F.arrivi || [], cl = F.classifica || [], sc = F.scadenza || [], out = [], c = F.tmdb ? dataOf(s, 'cat') : {}, a = srcOn('sa') ? dataOf(s, 'sa') : {};
-    function lab(x) { return [x.s, x.v ? 'visto ' + art('dal', x.d) : x.u && x.d <= dIt(Date.now()) ? 'annunciato per ' + art('il', x.d) : dText(x.d)].filter(Boolean).join(', ').replace(/^./, function (c) { return c.toUpperCase(); }); }
-    function from() { return uniq(concat(arr.map(function (k) { return (dataOf(s, k).l || []).length ? [k] : []; }))); }
-    out.push({ id: 'nov', title: 'Aggiunti di recente', items: newsList(s, 'nov'), sub: lab, src: srcLine(s, from()), why: whyNot(s, 'novita', arr) });
+    function lab(x) { return [x.s, x.or ? 'prima TV ' + art('il', x.d) : x.v ? 'visto ' + art('dal', x.d) : x.u && x.d <= dIt(Date.now()) ? 'annunciato per ' + art('il', x.d) : dText(x.d)].filter(Boolean).join(', ').replace(/^./, function (c) { return c.toUpperCase(); }); }
+var nov = newsList(s, 'nov'), usc = newsList(s, 'usc');
+    out.push({ id: 'nov', title: 'Aggiunti di recente', items: nov, sub: lab, src: srcLine(s, nov.from, 'nov'), why: whyNot(s, 'novita', arr) });
     var tk = cl.filter(function (k) { var o = dataOf(s, k); return srcOn(k) && (o.film || []).length + (o.serie || []).length; })[0], top = tk && dataOf(s, tk);
     if (top) [['film', 'film'], ['serie', 'serie']].forEach(function (k) {
-      if ((top[k[0]] || []).length) out.push({ id: 'top' + k[0], title: 'Top 10 in Italia: ' + k[1], top: true, items: top[k[0]], sub: function (x) { return x.s || ''; }, src: top.per + '. ' + srcLine(s, [tk]) });
+      if ((top[k[0]] || []).length) out.push({ id: 'top' + k[0], title: 'Top 10 in Italia: ' + k[1], top: true, items: top[k[0]], sub: function (x) { return x.s || ''; }, src: top.per + '. ' + srcLine(s, [tk], 'top') });
     });
     else out.push({ id: 'top', title: 'Top 10 in Italia', items: [], why: 'Classifica non disponibile. ' + whyNot(s, 'classifica', cl) });
-    out.push({ id: 'usc', title: 'In uscita', items: newsList(s, 'usc'), sub: lab, src: srcLine(s, from()), why: whyNot(s, 'uscite', F.sa && !F.sa.uscite ? arr.filter(function (k) { return k !== 'sa'; }) : arr) });
+    out.push({ id: 'usc', title: 'In uscita', items: usc, sub: lab, src: srcLine(s, usc.from, 'usc'), why: whyNot(s, 'uscite', F.sa && !F.sa.uscite ? arr.filter(function (k) { return k !== 'sa'; }) : arr) });
     if (F.sa && F.sa.episodi && (a.eps || []).length) out.push({ id: 'eps', title: 'Nuovi episodi della settimana', items: a.eps, sub: lab, src: srcLine(s, ['sa']) });
     (srcOn('cat') && c.rac || []).forEach(function (r, i) { if (r.l.length) out.push({ id: 'rac' + i, title: r.n, items: r.l, sub: none, src: srcLine(s, ['cat']) }); });
     if (srcOn('cat')) [['cf', 'Film'], ['cs', 'Serie']].forEach(function (k) { if ((c[k[0]] || []).length) out.push({ id: k[0], title: k[1], items: c[k[0]], sub: none, src: srcLine(s, ['cat']) }); });
-    var exp = newsList(s, 'exp'); if (exp.length) out.push({ id: 'exp', title: 'In scadenza', items: exp, sub: function (x) { return 'Fino ' + art('al', x.d); }, src: srcLine(s, sc) });
+    var exp = newsList(s, 'exp'); if (exp.length) out.push({ id: 'exp', title: 'In scadenza', items: exp, sub: function (x) { return 'Fino ' + art('al', x.d); }, src: srcLine(s, sc, 'exp') });
     return out;
   }
   function none() { return ''; }
@@ -430,12 +505,19 @@ window.Novita = function (T) {
     return out;
   }
   /** Quello che serve a una carta o al riquadro in evidenza: immagini alta e larga, trama, genere, anno, durata. */
+  /** Il titolo italiano di TMDB, se la fonte ha dato quello inglese e il codice del titolo è certo. Di un titolo senza nome italiano resta quello della fonte. */
+  function nameOf(x) { if (x.it) return x.it; var m = x.tm && tmOf(x); return m && m.t && !(m.t === m.ot && !/^(it|en)$/.test(m.ol || '')) ? m.t : x.t; }
   function info(x) {
     var m = tmOf(x) || {}, ns = x.ns || m.ns, du = x.dur || m.dur;
-    return { card: x.w && !x.bd && !m.bd ? fitPic(x.img, 400) : '', tall: (!x.w && x.img) || m.img || '', back: (x.bd ? 'https://image.tmdb.org/t/p/w780' + x.bd : '') || m.bd || (x.w ? fitPic(x.img, 1280) : ''), plot: x.plot || m.plot || '', genre: (x.g && x.g.length ? x.g : m.g || []).join(', '), date: String(x.y || m.y || ''), rating: '', len: du ? mins(du) : ns ? (ns === 1 ? '1 stagione' : ns + ' stagioni') : '', names: uniq([x.t, m.t].filter(Boolean)) };
+    return { card: x.w && !x.bd && !m.bd ? fitPic(x.img, 400) : '', tall: (!x.w && x.img) || m.img || '', back: (x.bd ? 'https://image.tmdb.org/t/p/w780' + x.bd : '') || m.bd || (x.w ? fitPic(x.img, 1280) : ''), plot: x.plot || m.plot || '', genre: (x.g && x.g.length ? x.g : m.g || []).join(', '), date: String(x.y || m.y || ''), rating: '', len: du ? mins(du) : ns ? (ns === 1 ? '1 stagione' : ns + ' stagioni') : '', names: uniq([nameOf(x), x.t, m.t, x.ot, m.ot].filter(Boolean)), t: nameOf(x) };
+  }
+  /** Quando arriva un titolo, per la scheda. Le date «prima TV» sono quelle del paese d'origine: TMDB non dà quelle italiane delle serie. */
+  function whenLine(x) {
+    var d = dText(x.d, 1), t = dIt(Date.now());
+    return x.e ? 'Disponibile fino ' + art('al', x.d, d) : x.or ? 'Prima TV ' + art('il', x.d, d) + ' (data originale: in Italia può essere il giorno dopo)' : x.v ? 'Visto in catalogo per la prima volta ' + art('il', x.d, d) : x.d > t ? 'Arriva ' + art('il', x.d, d) : x.u ? 'Annunciato per ' + art('il', x.d, d) : x.sa ? 'In catalogo ' + art('dal', x.d, d) : 'Arrivato ' + art('il', x.d, d);
   }
   function kindLine(s, x) { // la frase sopra il titolo in evidenza
-    return !x.d ? (x.n ? 'Numero ' + x.n + ' in Italia' : '') : x.e ? 'Disponibile fino ' + art('al', x.d) : x.d > dIt(Date.now()) ? 'Arriva ' + art('il', x.d) : x.v ? 'Visto in catalogo per la prima volta ' + art('il', x.d) : x.u ? 'Annunciato per ' + art('il', x.d) : 'Arrivato ' + art('il', x.d);
+    return !x.d ? (x.n ? 'Numero ' + x.n + ' in Italia' : '') : x.e ? 'Disponibile fino ' + art('al', x.d) : x.or ? 'Prima TV ' + art('il', x.d) : x.d > dIt(Date.now()) ? 'Arriva ' + art('il', x.d) : x.v ? 'Visto in catalogo per la prima volta ' + art('il', x.d) : x.u ? 'Annunciato per ' + art('il', x.d) : x.sa ? 'In catalogo ' + art('dal', x.d) : 'Arrivato ' + art('il', x.d);
   }
   /** Apre sulla TV l'app della piattaforma. I codici delle app non sono scritti qui: si cerca il nome tra quelle installate. */
   function openApp(s) {
@@ -453,7 +535,7 @@ window.Novita = function (T) {
   }
   function tmK(x) { return x.tm || nwKey(x) + '|' + (x.k || '') + '|' + (x.y || ''); }
   function tmOf(x) { var r = TMD[tmK(x)]; return keyOf('tm') && r && Date.now() - r.at < 90 * DAY ? r : null; }
-  function tmStale(x) { var r = tmOf(x); return !r || Date.now() - r.at > (!r.id || !r.plot || !r.yt ? 1 : 30) * DAY; }
+  function tmStale(x) { var r = tmOf(x); return !r || r.id && r.ol == null || Date.now() - r.at > (!r.id || !r.plot || !r.yt ? 1 : 30) * DAY; }
   /** Cerca il titolo giusto: nome identico e un solo candidato. Nel dubbio non si abbina niente. */
   async function tmFind(x) {
     var y = num(x.y), year = new Date().getFullYear(), ok = [], all = [], ks = x.k === 'film' ? ['movie'] : x.k === 'serie' ? ['tv'] : ['movie', 'tv'], i;
@@ -472,7 +554,7 @@ window.Novita = function (T) {
     if (id) {
       var d = await tmGet('/' + id, { append_to_response: 'videos,credits', include_video_language: 'it,en' });
       var v = ((d.videos || {}).results || []).filter(function (z) { return z.site === 'YouTube' && /Trailer|Teaser/.test(z.type); }).reduce(function (m, z) { return !m || rank(z) > rank(m) ? z : m; }, null);
-      r = { at: Date.now(), id: id, t: d.title || d.name || '', plot: d.overview || '', img: d.poster_path ? 'https://image.tmdb.org/t/p/w342' + d.poster_path : '', bd: d.backdrop_path ? 'https://image.tmdb.org/t/p/w1280' + d.backdrop_path : '', y: String(d.release_date || d.first_air_date || '').slice(0, 4), g: (d.genres || []).map(function (g) { return g.name; }).slice(0, 3), dur: d.runtime || 0, ns: d.number_of_seasons || 0, cast: ((d.credits || {}).cast || []).slice(0, 6).map(function (c) { return c.name; }).join(', '), yt: v ? v.key : '' };
+      r = { at: Date.now(), id: id, t: d.title || d.name || '', ot: d.original_title || d.original_name || '', ol: d.original_language || '', plot: d.overview || '', img: d.poster_path ? 'https://image.tmdb.org/t/p/w342' + d.poster_path : '', bd: d.backdrop_path ? 'https://image.tmdb.org/t/p/w1280' + d.backdrop_path : '', y: String(d.release_date || d.first_air_date || '').slice(0, 4), g: (d.genres || []).map(function (g) { return g.name; }).slice(0, 3), dur: d.runtime || 0, ns: d.number_of_seasons || 0, cast: ((d.credits || {}).cast || []).slice(0, 6).map(function (c) { return c.name; }).join(', '), yt: v ? v.key : '' };
     }
     if (TMD !== box) return r; // intanto la chiave è stata tolta
     TMD[tmK(x)] = r; var ks = Object.keys(TMD); if (ks.length > 900) ks.sort(function (a, b) { return TMD[a].at - TMD[b].at; }).slice(0, 200).forEach(function (z) { delete TMD[z]; });
@@ -517,8 +599,8 @@ window.Novita = function (T) {
   function sheetOf(s, x, err) {
     var m = tmOf(x) || {}, i = info(x), cast = x.cast || m.cast, no = [], wait = !!tmJobs[tmK(x)];
     [[i.plot, 'trama'], [i.date, 'anno'], [i.genre, 'genere'], [i.len, 'durata'], [cast, 'cast'], [m.yt, 'trailer']].forEach(function (z) { if (!z[0]) no.push(z[1]); });
-    return { t: x.t, back: i.back, tall: i.tall, plot: i.plot, cast: cast || '', yt: m.yt || '', url: x.url || '', meta: [x.s, i.date, i.genre, i.len].filter(Boolean),
-      when: x.d ? (x.e ? 'Disponibile fino ' : x.v ? 'Visto in catalogo per la prima volta ' : x.d > dIt(Date.now()) ? 'Arriva ' : x.u ? 'Annunciato per ' : 'Arrivato ') + art(x.e ? 'al' : 'il', x.d, dText(x.d, 1)) : x.n ? 'Numero ' + x.n + ' in Italia' : '',
+    return { t: i.t, back: i.back, tall: i.tall, plot: i.plot, cast: cast || '', yt: m.yt || '', url: x.url || '', meta: [x.s, i.date, i.genre, i.len].filter(Boolean),
+      when: x.d ? whenLine(x) : x.n ? 'Numero ' + x.n + ' in Italia' : '',
       why: !no.length ? '' : wait ? 'Cerco gli altri dati…' : !keyOf('tm') ? 'Con la chiave gratuita di TMDB si vedono anche: ' + no.join(', ') + '.' : err ? 'TMDB non si legge (' + err + '). Mancano: ' + no.join(', ') + '.' : 'Non disponibile: ' + no.join(', ') + '.',
       src: m.id ? 'Trama, cast e immagini: TMDB, letto ' + whenT(m.at) + '.' : '', names: i.names, noKey: !keyOf('tm') && no.length > 0 };
   }
@@ -531,8 +613,8 @@ window.Novita = function (T) {
       miss(plot, 'trama'); miss(y, 'anno'); miss(g.length, 'genere'); miss(dur || ns, 'durata'); miss(cast, 'cast'); miss(m.yt, 'trailer');
       var miss1 = no.length ? no.join(', ') : '', why = !miss1 ? '' : wait ? 'Cerco gli altri dati…' : !keyOf('tm') ? 'Con la chiave gratuita di TMDB si vedono anche: ' + miss1 + '.' : err ? 'TMDB non si legge (' + esc(err) + '). Mancano: ' + miss1 + '.' : 'Non disponibile: ' + miss1 + '.';
       el.innerHTML = '<div class="detail nw-sheet"><div class="backdrop" style="background-image:' + T.cssUrl(fitPic(bd, 1280)) + '"></div><div class="shade"></div><div class="inner">' +
-        '<div class="nw-cover' + (wide || !p ? ' wide' : '') + '"><span>' + esc(x.t) + '</span>' + (p ? '<i style="background-image:' + T.cssUrl(fitPic(p, 640)) + '"></i>' : '') + '</div><div class="info"><h1>' + esc(x.t) + '</h1>' +
-        '<div class="nw-when">' + esc([s.nome, x.d ? (x.e ? 'disponibile fino ' : x.v ? 'visto in catalogo per la prima volta ' : x.d > dIt(Date.now()) ? 'arriva ' : x.u ? 'annunciato per ' : 'arrivato ') + art(x.e ? 'al' : 'il', x.d, dText(x.d, 1)) : x.n ? 'numero ' + x.n + ' in classifica' : ''].filter(Boolean).join(': ')) + '</div>' +
+        '<div class="nw-cover' + (wide || !p ? ' wide' : '') + '"><span>' + esc(nameOf(x)) + '</span>' + (p ? '<i style="background-image:' + T.cssUrl(fitPic(p, 640)) + '"></i>' : '') + '</div><div class="info"><h1>' + esc(nameOf(x)) + '</h1>' +
+        '<div class="nw-when">' + esc([s.nome, x.d ? whenLine(x).replace(/^./, function (c) { return c.toLowerCase(); }) : x.n ? 'numero ' + x.n + ' in classifica' : ''].filter(Boolean).join(': ')) + '</div>' +
         '<div class="meta">' + [x.s, y, g.join(', '), dur ? mins(dur) : ns ? (ns === 1 ? '1 stagione' : ns + ' stagioni') : ''].filter(Boolean).map(function (z) { return '<span>' + esc(z) + '</span>'; }).join('') + '</div>' +
         (plot ? '<div class="plot">' + esc(plot) + '</div>' : '') + (cast ? '<div class="people">Con: ' + esc(cast) + '</div>' : '') + (why ? '<div class="people no">' + why + '</div>' : '') +
         '<div class="btns" data-g="btns" data-axis="h"><div class="btn primary f" data-a="find">' + (own ? 'Guarda dalle tue liste' : 'Cerca nelle tue liste') + '</div><div class="btn f" data-a="app">Guarda su ' + esc(s.nome) + '</div>' + (m.yt ? '<div class="btn f" data-a="yt">Trailer</div>' : '') + (!keyOf('tm') && miss1 ? '<div class="btn f" data-a="keys">Chiavi gratuite</div>' : '') + '</div>' +
@@ -546,7 +628,7 @@ window.Novita = function (T) {
       resume: function (e) { load(); draw(); e.focus = null; },
       onOk: function (f) {
         var a = f.getAttribute('data-a'), m = tmOf(x) || {};
-        if (a === 'find') T.push(own ? T.detail(own) : T.Search(m.t || x.t)); else if (a === 'app') openApp(s); else if (a === 'yt') trailer(m.yt); else if (a === 'keys') T.push(Keys());
+        if (a === 'find') T.push(own ? T.detail(own) : T.Search(nameOf(x))); else if (a === 'app') openApp(s); else if (a === 'yt') trailer(m.yt); else if (a === 'keys') T.push(Keys());
       }
     };
   }
@@ -554,14 +636,14 @@ window.Novita = function (T) {
   // ---------- chiavi gratuite ----------
   var KEYS = [['sa', 'Streaming Availability', 'novità, uscite, scadenze e Top 10 di quasi tutte le piattaforme in abbonamento'], ['tm', 'TMDB', 'locandine, trame italiane, cast e trailer']];
   function forget(k) { // chiave tolta: spariscono anche i suoi dati
-    if (k === 'tm') { TMD = {}; S.set('tmdb', TMD); S.set('tmLists', null); }
-    SVC.forEach(function (s) { var id = srcId(s, k === 'tm' ? 'cat' : 'sa'); delete NWD[id]; S.set('n:' + id, null); });
+    if (k === 'tm') { TMD = {}; S.set('tmdb', TMD); S.set('tmLists', null); S.set('tmFilms', null); }
+    SVC.forEach(function (s) { (k === 'tm' ? ['cat', 'tmu'] : ['sa']).forEach(function (z) { var id = srcId(s, z); delete NWD[id]; S.set('n:' + id, null); }); });
   }
   var gen = 0; // cambia quando si tolgono le chiavi: una prova ancora in corso non deve rimetterle
   /** Prova una chiave e la salva solo se funziona. Restituisce la frase da mostrare. */
   async function tryKey(k, v, g) {
     try {
-      if (k === 'sa') { var u = saUse(); u.n++; S.set('saUse', u); json(await srcGet(SA + '/countries/it', { key: v })); } // la prova si conta, ma non si ferma al limite del mese
+      if (k === 'sa') { var u = saUse(); u.n++; u.k++; S.set('saUse', u); json(await srcGet(SA + '/countries/it', { key: v })); } // la prova si conta, ma non si ferma al limite del mese
       else await tmGet('/configuration', {}, v);
     } catch (e) { return e.st === 401 || e.st === 403 ? 'la chiave non è valida, non l’ho salvata.' : 'non riesco a provarla (' + e.message + '), non l’ho salvata.'; }
     if (g !== gen) return 'annullata, non l’ho salvata.';
@@ -641,6 +723,6 @@ window.Novita = function (T) {
     Keys: Keys, Sheet: Sheet, EventSheet: EventSheet, evSay: evSay, evState: evState, hm: hm, evDay: evDay, has: function (pf) { return !!forScreen(pf); }, of: forScreen, list: function () { return SVC.map(function (s) { return [screenOf(s), s.nome]; }); },
     sheet: sheetOf, hasKey: function (k) { return !!keyOf(k); }, tryKey: function (k, v) { return tryKey(k, v, gen); }, dropKey: function (k) { gen++; S.set('key.' + k, ''); forget(k); redraw(); },
     sections: sections, load: newsLoad, busy: busy, info: info, kind: kindLine, key: nwKey, fillIn: fillIn, read: tmLoad, ready: function (x) { return !keyOf('tm') || !tmStale(x); }, openApp: openApp, noKeys: function (s) { return srcsOf(s).some(function (k) { return !srcOn(k); }); },
-    test: { SRC: SRC, srcLoad: srcLoad, data: function () { return NWD; }, svc: SVC, crSeason: crSeason, dIt: dIt, topData: topData, topCards: topCards, sections: sections, tmFind: tmFind, catSrc: catSrc }
+    test: { SRC: SRC, info: info, srcLoad: srcLoad, data: function () { return NWD; }, svc: SVC, crSeason: crSeason, dIt: dIt, topData: topData, topCards: topCards, sections: sections, tmFind: tmFind, catSrc: catSrc }
   };
 };

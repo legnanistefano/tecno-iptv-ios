@@ -46,7 +46,7 @@ var ponteX = {}; // titoli dell'ultima pagina letta: piattaforma -> chiave -> ti
 function carta(s, z, x) {
   if (x.at) return { id: 'e' + x.id, t: x.t, ev: { at: x.at, stato: N.evState(x), dice: N.evSay(x), c: x.c, g: String(x.g || ''), h: x.h, a: x.a, im: x.im, r: x.r, v: x.v } };
   var i = N.info(x), su = N.test.dIt(Date.now());
-  return { id: ponteChiave(x), t: x.t, k: x.k || '', n: z.top ? x.n || 0 : 0, sub: z.sub(x) || '', s: x.s || '', tall: i.tall, back: i.back, plot: i.plot, genre: i.genre, y: i.date, len: i.len, names: i.names, dice: N.kind(s, x), futuro: !!(x.d && x.d > su), pronto: N.ready(x) };
+  return { id: ponteChiave(x), t: i.t, k: x.k || '', n: z.top ? x.n || 0 : 0, sub: z.sub(x) || '', s: x.s || '', tall: i.tall, back: i.back, plot: i.plot, genre: i.genre, y: i.date, len: i.len, names: i.names, dice: N.kind(s, x), futuro: !!(x.d && x.d > su), pronto: N.ready(x) };
 }
 function pagina(id) {
   var s = N.of(id); if (!s) return 'null'; var m = ponteX[id] = {};

@@ -90,15 +90,23 @@ struct PFinder: Sendable {
         let year = PText.year(in: x.y).flatMap { Int($0) }
         func one(_ wantSeries: Bool) -> Entry? {
             // Una copia in un'altra lingua vale solo se la piattaforma stessa è fatta di quelle cartelle. Prima le italiane.
-            let l = names.flatMap { by[$0] ?? [] }.filter { $0.series == wantSeries && ($0.lang < 2 || here.contains(id($0))) }.sorted { $0.lang < $1.lang }
+            var l: [Entry] = []
+            for n in names { l += by[n] ?? [] }
+            l = l.filter { (e: Entry) -> Bool in e.series == wantSeries && (e.lang < 2 || here.contains(id(e))) }
+            l.sort { (a: Entry, b: Entry) -> Bool in a.lang < b.lang }
             guard let year else {
                 let a = l.filter { here.contains(id($0)) }
                 return Set(a.compactMap { $0.year }).count > 1 ? nil : a.first      // omonimi di anni diversi: non si sa quale
             }
             func near(_ e: Entry) -> Bool { e.year.map { abs($0 - year) < 2 } ?? false }
             let own = l.filter { here.contains(id($0)) }
-            return own.first { $0.year == year } ?? l.first { $0.year == year && $0.lang == 0 } ?? own.first { $0.year == nil }
-                ?? l.first { $0.year == year } ?? own.first(where: near) ?? l.first(where: near)
+            // Una condizione per volta: tutte insieme in una riga sono troppo per il compilatore di Apple.
+            if let e = own.first(where: { $0.year == year }) { return e }
+            if let e = l.first(where: { $0.year == year && $0.lang == 0 }) { return e }
+            if let e = own.first(where: { $0.year == nil }) { return e }
+            if let e = l.first(where: { $0.year == year }) { return e }
+            if let e = own.first(where: near) { return e }
+            return l.first(where: near)
         }
         let got = (x.k == "film" ? [false] : x.k == "serie" ? [true] : [true, false]).compactMap { one($0) }
         return got.count == 1 ? make(got[0]) : nil
@@ -126,8 +134,13 @@ extension PlatformSession {
     /// Partite da mettere in evidenza: quelle in corso, poi le prossime.
     var heroEvents: [RealItem] {
         var seen = Set<String>()
-        return Array(shows.flatMap { $0.events }.filter { ($0.ev?.stato == "ora" || $0.ev?.stato == "poi") && seen.insert($0.id).inserted }
-            .sorted { ($0.ev?.at ?? 0) < ($1.ev?.at ?? 0) }.prefix(5))
+        var l: [RealItem] = []
+        for x in shows.flatMap({ $0.events }) {
+            let stato = x.ev?.stato ?? ""
+            if (stato == "ora" || stato == "poi") && seen.insert(x.id).inserted { l.append(x) }
+        }
+        l.sort { (a: RealItem, b: RealItem) -> Bool in (a.ev?.at ?? 0) < (b.ev?.at ?? 0) }
+        return Array(l.prefix(5))
     }
 
     /// Un titolo della fonte nella forma che usano tutte le schede.
@@ -135,7 +148,11 @@ extension PlatformSession {
         func text(_ s: String?) -> String? { PText.clean(s) }
         let own = mine[x.id], poster = text(x.tall) ?? own?.poster, back = text(x.back) ?? own?.backdrop
         // I segni in fondo cambiano l'id: le schede si ridisegnano quando arriva la locandina o si trova il titolo nelle liste.
-        let marks = "\u{1}" + (poster == nil ? "" : "p") + (back == nil ? "" : "b") + (own == nil ? "" : "m") + (text(x.plot) == nil ? "" : "t")
+        var marks = "\u{1}"
+        if poster != nil { marks += "p" }
+        if back != nil { marks += "b" }
+        if own != nil { marks += "m" }
+        if text(x.plot) != nil { marks += "t" }
         let genres = (x.genre ?? "").components(separatedBy: ", ").filter { !$0.isEmpty }
         var t = PTitle(id: "real:\(x.id)" + marks, kind: x.k == "serie" ? .series : .movie, rawID: x.id, name: x.t, year: PText.year(in: x.y),
                        poster: poster ?? back, backdrop: back, plot: text(x.plot) ?? own?.plot, cast: nil, director: nil, genres: genres,
